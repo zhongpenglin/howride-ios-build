@@ -243,7 +243,7 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     resolvePendingPermissions(state: central.state)
   }
 
-  private func resolvePendingPermissions(state: CBCentralManager.State) {
+  private func resolvePendingPermissions(state: CBManagerState) {
     guard !pendingPermResults.isEmpty else { return }
     let auth = CBManager.authorization
     var value: Bool?
