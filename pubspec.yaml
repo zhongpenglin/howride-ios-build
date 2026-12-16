@@ -1,0 +1,24 @@
+name: bike_app
+description: HowRide —— 两轮车终端蓝牙调试工具（Android / iOS 双端 Flutter 实现）
+publish_to: 'none'
+version: 2.1.7+11
+
+environment:
+  sdk: '>=3.6.0 <4.0.0'
+
+# 有意保持「零第三方依赖」：
+# 蓝牙、文件选择、偏好存储、系统设置跳转全部通过原生 MethodChannel 实现，
+# 这样 flutter pub get 不需要外网、不会因插件版本漂移导致编译失败，
+# 也避免不同厂商 ROM 上插件与原生蓝牙栈冲突。
+dependencies:
+  flutter:
+    sdk: flutter
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/images/
