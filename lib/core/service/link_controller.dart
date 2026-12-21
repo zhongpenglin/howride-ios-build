@@ -153,6 +153,9 @@ class LinkController {
   /// 扫描到设备（业务层负责去重、排序与历史记录）
   void Function(DeviceItem device)? onDeviceFound;
 
+  /// 系统配对列表发生变化（配对完成/忘记设备），业务层据此刷新「系统已配对」
+  void Function()? onBondChanged;
+
   /* ------------------------------ 内部 ------------------------------ */
 
   final BikeDecoder _decoder = BikeDecoder();
@@ -388,7 +391,11 @@ class LinkController {
       case BleEventType.bluetoothOff:
         _error('蓝牙已关闭', module: '连接');
         _scanning = false;
-        if (_state == LinkState.scanning) {
+        if (_state != LinkState.idle) {
+          // 系统关闭蓝牙时可能不回调 GATT DISCONNECTED：这里直接收尾，
+          // 避免界面停在「已连接」或卡在连接中
+          _stopHeartbeat();
+          _failPending('链路已断开');
           _setState(LinkState.idle);
         } else {
           _notify();
@@ -419,13 +426,19 @@ class LinkController {
         break;
       case BleEventType.disconnected:
         final wasReady = _state != LinkState.idle;
+        final reason = e.reason ?? 'lost';
         _stopHeartbeat();
         _failPending('链路已断开');
         _setState(LinkState.idle);
         if (wasReady) {
-          log(LogLevel.warn, '连接',
-              e.reason == 'manual' ? '连接已断开（手动）' : '连接意外断开，请重连',
-              source: LogSource.ble);
+          final text = switch (reason) {
+            'manual' => '连接已断开（手动）',
+            'bt_off' => '系统蓝牙已关闭，连接已断开',
+            'unbonded' => '系统已忘记该设备，连接已断开',
+            'acl_lost' => '系统已断开蓝牙连接，请重连',
+            _ => '连接意外断开，请重连',
+          };
+          log(LogLevel.warn, '连接', text, source: LogSource.ble);
         }
         break;
       case BleEventType.notify:
@@ -448,6 +461,22 @@ class LinkController {
         if (e.rssi != null) {
           _rssi = e.rssi!;
           _notify();
+        }
+        break;
+      case BleEventType.bondChanged:
+        final mac = e.mac ?? '';
+        final text = switch (e.reason) {
+          'bonded' => '系统配对完成',
+          'failed' => '系统配对未完成',
+          _ => '系统已忘记设备',
+        };
+        log(LogLevel.info, '连接', '$text：$mac', source: LogSource.ble);
+        onBondChanged?.call();
+        break;
+      case BleEventType.sysEvent:
+        final msg = e.reason ?? '';
+        if (msg.isNotEmpty) {
+          log(LogLevel.info, '连接', msg, source: LogSource.ble);
         }
         break;
     }

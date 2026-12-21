@@ -89,6 +89,9 @@ class AppController extends ChangeNotifier {
     link.onDeviceFound = _onDeviceFound;
     link.onFrame = _onFrame;
     link.onTelemetry = _onTelemetry;
+    link.onBondChanged = () {
+      refreshBondedDevices();
+    };
     _params = ParamCatalog.defaults();
     // 基线取出厂默认值：协议未定义参数读取，界面初始值就是出厂默认，
     // 因此「没改过」= 等于默认。若把基线留空，导入一份与当前完全相同的配置
@@ -111,7 +114,7 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
-  static const String appVersion = 'V1.0.6';
+  static const String appVersion = 'V1.0.1';
 
   /// 终端日志（0x03）逐行落盘的文件名，导出日志时一并导出
   static const String mcuDebugFile = 'mcudebug.ini';

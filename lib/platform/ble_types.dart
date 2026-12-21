@@ -20,6 +20,12 @@ enum BleEventType {
 
   /// 连接建立后读到的真实 RSSI
   rssi,
+
+  /// 系统蓝牙配对状态变化（Android：配对完成/失败/被忘记）
+  bondChanged,
+
+  /// 原生层诊断事件（系统蓝牙/ACL/GATT 回调），仅用于写入 App 日志
+  sysEvent,
 }
 
 class BleEvent {

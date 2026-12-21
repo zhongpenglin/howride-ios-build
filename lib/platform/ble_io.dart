@@ -97,6 +97,19 @@ class BleChannelPlatform implements BlePlatform {
           reason: (m['failed'] as List?)?.map((e) => '$e').join('、'),
         ));
         break;
+      case 'bondChanged':
+        _ctl.add(BleEvent(
+          BleEventType.bondChanged,
+          mac: m['mac'] as String?,
+          reason: m['state'] as String?,
+        ));
+        break;
+      case 'sysEvent':
+        _ctl.add(BleEvent(
+          BleEventType.sysEvent,
+          reason: m['msg'] as String?,
+        ));
+        break;
     }
   }
 
