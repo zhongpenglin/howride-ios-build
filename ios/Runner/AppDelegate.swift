@@ -581,7 +581,7 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         }
         self.beginDiscovery(t)
       }
-      DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(1.5), execute: fallback)
+      DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(1500), execute: fallback)
     }
     central.connect(target, options: nil)
   }
