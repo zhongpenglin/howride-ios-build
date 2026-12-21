@@ -4,10 +4,12 @@
 /// 扫描前是静态图标与「开始扫描」，扫描中是雷达旋转 + 已发现台数 + 进度条，
 /// 结束后给出「扫描完成/N 台」「未发现设备」等结论，按钮随阶段切换。
 ///
-/// 另加「系统已配对设备」区块：读取系统蓝牙设置中已配对的 BLE 设备，
+/// 另加「系统已配对设备」区块（仅 Android）：读取系统蓝牙设置中已配对的 BLE 设备，
 /// 可直接点击连接（仍由 App 建立 GATT，跳过扫描），原有扫描流程保持不变。
+/// iOS 无系统配对列表 API，该区块不展示（自动连接由 App 历史记录/系统已连接外设支撑）。
 library;
 
+import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform;
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 
@@ -115,7 +117,9 @@ class _BlePageState extends State<BlePage> with WidgetsBindingObserver {
             _connectedCard(context, c),
           ],
           _scanCard(context, c),
-          _bondedSection(context, c),
+          // iOS 没有系统配对列表 API（CoreBluetooth 无法枚举），不展示该区块
+          if (defaultTargetPlatform != TargetPlatform.iOS)
+            _bondedSection(context, c),
           if (c.visibleDevices.isNotEmpty ||
               phase == ScanPhase.scanning) ...<Widget>[
             SectionHead(t('设备列表'), trailing: t('{n} 台', <String, String>{

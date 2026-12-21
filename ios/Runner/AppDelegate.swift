@@ -18,7 +18,8 @@ import UniformTypeIdentifiers
 /// 说明：iOS 不暴露蓝牙 MAC 地址，设备标识统一使用 `CBPeripheral.identifier`（UUID 字符串），
 /// Flutter 侧把它当作 mac 字段使用；同一设备在同一台手机上该 UUID 稳定。
 /// iOS 无系统配对列表 API：`bondedDevices` 用「App 历史连接记录 + CoreBluetooth 系统缓存」近似，
-/// 供「系统已配对设备」列表与自动连接复用。
+/// 并把系统当前仍连接的 BLE 外设（retrieveConnectedPeripherals）一并列出/并入扫描结果，
+/// 供「系统已配对设备」列表、设备列表与自动连接复用。
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private var ble: BleCentral?
@@ -210,6 +211,8 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
 
   private var mtu = 23
   private var connected = false
+  /// 是否已对当前外设发起 discoverServices（避免 didConnect 与已连接外设兜底路径重复发起）
+  private var discoveryStarted = false
   /// 本次连接实际使用的下行写通道（FF21 优先，缺失时回退 FF01）
   private var writeChar = "ff21"
   private var writeFallback = false
@@ -324,40 +327,90 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
   ///
   /// iOS 没有查询系统配对列表的 API：这里用「App 历史连接记录 + CoreBluetooth 系统缓存」近似——
   /// 从 UserDefaults 读取 Dart 侧持久化的 history（mac 即 CBPeripheral.identifier），
-  /// 再经 retrievePeripherals(withIdentifiers:) 取系统仍认识的外设，
+  /// 再经 retrievePeripherals(withIdentifiers:) 取系统仍认识的外设；
+  /// 另外把系统当前仍连接的 BLE 外设（如被系统设置/其他 App 占着连接）也列出来，
   /// 供「系统已配对设备」列表与「启动/回前台自动连接」复用。
   func bondedDevices() -> [[String: Any]] {
     guard CBManager.authorization == .allowedAlways else { return [] }
-    guard let raw = UserDefaults.standard.string(forKey: "history"),
+    var out: [[String: Any]] = []
+    var seen = Set<String>()
+    if let raw = UserDefaults.standard.string(forKey: "history"),
       let data = raw.data(using: .utf8),
       let obj = try? JSONSerialization.jsonObject(with: data),
       let list = obj as? [[String: Any]]
-    else { return [] }
-    var ids: [UUID] = []
-    var nameByMac: [String: String] = [:]
-    for item in list {
-      guard let mac = item["mac"] as? String, let uuid = UUID(uuidString: mac) else { continue }
-      if nameByMac[mac.uppercased()] == nil {
-        ids.append(uuid)
-        nameByMac[mac.uppercased()] = (item["name"] as? String) ?? ""
+    {
+      var ids: [UUID] = []
+      var nameByMac: [String: String] = [:]
+      for item in list {
+        guard let mac = item["mac"] as? String, let uuid = UUID(uuidString: mac) else { continue }
+        if nameByMac[mac.uppercased()] == nil {
+          ids.append(uuid)
+          nameByMac[mac.uppercased()] = (item["name"] as? String) ?? ""
+        }
+      }
+      if !ids.isEmpty {
+        for p in central.retrievePeripherals(withIdentifiers: ids) {
+          let mac = p.identifier.uuidString
+          let cached = nameByMac[mac.uppercased()] ?? ""
+          var name = cached
+          if let n = p.name, !n.isEmpty {
+            name = n
+          }
+          seen.insert(mac.uppercased())
+          out.append([
+            "mac": mac,
+            "name": name,
+            "type": 2, // 2 = BLE（与 Android BluetoothDevice.DEVICE_TYPE_LE 对应）
+          ])
+        }
       }
     }
-    if ids.isEmpty { return [] }
-    var out: [[String: Any]] = []
-    for p in central.retrievePeripherals(withIdentifiers: ids) {
+    // 系统当前仍保持连接的 BLE 外设（即使不在本 App 历史中，也列出以便直接接管连接）
+    for p in connectedPeripherals() {
       let mac = p.identifier.uuidString
-      let cached = nameByMac[mac.uppercased()] ?? ""
-      var name = cached
+      if !seen.insert(mac.uppercased()).inserted { continue }
+      var name = "已连接设备"
       if let n = p.name, !n.isEmpty {
         name = n
       }
       out.append([
         "mac": mac,
         "name": name,
-        "type": 2, // 2 = BLE（与 Android BluetoothDevice.DEVICE_TYPE_LE 对应）
+        "type": 2,
       ])
     }
     return out
+  }
+
+  /// 系统当前仍保持连接的 BLE 外设（被系统设置或其他 App 连接的外设通常不再广播，扫描发现不了）
+  private func connectedPeripherals() -> [CBPeripheral] {
+    let services = BleCentral.targetServiceShorts.map { CBUUID(string: $0.uppercased()) }
+    return central.retrieveConnectedPeripherals(withServices: services)
+  }
+
+  /// 把系统当前已连接的 BLE 外设并入扫描结果：
+  /// 被连接的 BLE 外设一般停止广播，scanForPeripherals 扫不到，
+  /// 这里用 retrieveConnectedPeripherals 兜底上报，用户仍可在列表中看到并接管连接。
+  /// 不写入 lastRssi/lastHadName：若之后又收到它的广播包，didDiscover 仍会正常更新。
+  private func emitConnectedPeripherals() {
+    for p in connectedPeripherals() {
+      let id = p.identifier
+      discovered[id] = p
+      var name = "已连接设备"
+      if let n = p.name, !n.isEmpty {
+        name = n
+      }
+      emit([
+        "type": "scanResult",
+        "mac": id.uuidString,
+        "name": name,
+        "rssi": -60,
+        "model": NSNull(),
+        "state": NSNull(),
+        "battery": NSNull(),
+        "hasAdv": false,
+      ])
+    }
   }
 
   /* ---------------- 扫描 ---------------- */
@@ -385,6 +438,8 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
       withServices: nil,
       options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
     )
+    // 已被系统/其他 App 连着的 BLE 外设不再广播，扫描发现不了：并入系统当前连接的外设兜底
+    emitConnectedPeripherals()
     let work = DispatchWorkItem { [weak self] in
       self?.stopScanInternal()
       self?.emit(["type": "scanStopped"])
@@ -478,7 +533,10 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
       emit(["type": "connectError", "reason": "BAD_ID"])
       return
     }
-    guard let target = discovered[uuid] ?? central.retrievePeripherals(withIdentifiers: [uuid]).first else {
+    guard let target = discovered[uuid]
+      ?? central.retrievePeripherals(withIdentifiers: [uuid]).first
+      ?? connectedPeripherals().first(where: { $0.identifier == uuid })
+    else {
       emit(["type": "connectError", "reason": "NOT_FOUND"])
       return
     }
@@ -491,6 +549,7 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
       central.cancelPeripheralConnection(old)
     }
     connected = false
+    discoveryStarted = false
     chars.removeAll()
     knownServices = []
     pendingCharServices.removeAll()
@@ -513,7 +572,26 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     connectTimer = work
     DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(10), execute: work)
 
+    // 系统设置或其他 App 已保持连接的外设（retrieveConnectedPeripherals 拿到）：
+    // 部分 iOS 版本上 connect 不再回调 didConnect，加 1.5s 兜底直接开始发现服务
+    if target.state == .connected {
+      let fallback = DispatchWorkItem { [weak self, weak target] in
+        guard let self = self, let t = target, self.peripheral === t, !self.discoveryStarted else {
+          return
+        }
+        self.beginDiscovery(t)
+      }
+      DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(1.5), execute: fallback)
+    }
     central.connect(target, options: nil)
+  }
+
+  /// 开始发现服务（didConnect 与"系统已连接外设"的兜底路径共用，避免重复发起）
+  private func beginDiscovery(_ peripheral: CBPeripheral) {
+    guard !discoveryStarted, peripheral === self.peripheral else { return }
+    discoveryStarted = true
+    // 遍历全部服务（不限制 0xFF00）：特征按短 UUID 索引，ff01/ff02 等目标特征不依赖服务归属
+    peripheral.discoverServices(nil)
   }
 
   func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
@@ -521,8 +599,7 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
       central.cancelPeripheralConnection(peripheral)
       return
     }
-    // 遍历全部服务（不限制 0xFF00）：特征按短 UUID 索引，ff01/ff02 等目标特征不依赖服务归属
-    peripheral.discoverServices(nil)
+    beginDiscovery(peripheral)
   }
 
   func centralManager(
@@ -542,6 +619,7 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     guard peripheral === self.peripheral else { return }
     let was = connected
     connected = false
+    discoveryStarted = false
     chars.removeAll()
     knownServices = []
     pendingCharServices.removeAll()
@@ -875,6 +953,7 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
   private func closePeripheral() {
     connectTimer?.cancel()
     connectTimer = nil
+    discoveryStarted = false
     pendingCharServices.removeAll()
     knownServices = []
     subscribedChars.removeAll()
