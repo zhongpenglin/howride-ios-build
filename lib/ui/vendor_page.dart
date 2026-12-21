@@ -601,7 +601,8 @@ class _VendorPageState extends State<VendorPage> {
                     () => _fill(BikeBuilders.heartbeat(c.link.nextSeq(), 0))),
                 _quick(
                     T('填充请求故障码'),
-                    () => _fill(BikeBuilders.faultRequest(FaultCategory.all,
+                    () => _fill(BikeBuilders.faultRequest(
+                        c.link.nextSeq(), FaultCategory.all,
                         config: c.link.config))),
                 _quick(T('清空'), () => _fill(null)),
               ],

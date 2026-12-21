@@ -7,15 +7,18 @@ import UniformTypeIdentifiers
 ///
 /// 通道协议与 Android 端完全一致：
 /// - `bike_app/ble`        MethodChannel：permStatus / requestPermissions / startScan / stopScan /
-///                            connect / disconnect / mtu / deviceName / subscribed / writeChar / write
+///                            bondedDevices / connect / disconnect / mtu / deviceName / subscribed /
+///                            writeChar / write
 /// - `bike_app/ble_events` EventChannel ：scanResult / scanStopped / bluetoothOff / connected /
-///                            connectTimeout / connectError / disconnected / notify / writeError / subscribed
+///                            connectTimeout / connectError / disconnected / notify / rssi / subscribed
 /// - `bike_app/native`     MethodChannel：permStatus / requestPermissions / pickFile / readFileBytes /
 ///                            saveFile / shareText / shareFile / openAppSettings / openBluetoothSettings /
 ///                            keepScreenOn / platformInfo / prefsGet / prefsSet / toast
 ///
 /// 说明：iOS 不暴露蓝牙 MAC 地址，设备标识统一使用 `CBPeripheral.identifier`（UUID 字符串），
 /// Flutter 侧把它当作 mac 字段使用；同一设备在同一台手机上该 UUID 稳定。
+/// iOS 无系统配对列表 API：`bondedDevices` 用「App 历史连接记录 + CoreBluetooth 系统缓存」近似，
+/// 供「系统已配对设备」列表与自动连接复用。
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private var ble: BleCentral?
@@ -81,11 +84,15 @@ import UniformTypeIdentifiers
         result(central.currentSubscribed())
       case "writeChar":
         result(central.currentWriteChar())
+      case "bondedDevices":
+        // iOS 无系统配对列表 API：用历史连接记录 + 系统缓存近似（见 BleCentral.bondedDevices）
+        result(central.bondedDevices())
       case "write":
         let args = call.arguments as? [String: Any]
         let char = args?["char"] as? String ?? "ff21"
         let hex = args?["hex"] as? String ?? ""
-        result(central.write(charShort: char, hex: hex))
+        // 异步队列：等写完成回调后再返回结果（与 Android 端一致，避免并发写丢帧）
+        central.write(charShort: char, hex: hex, result: result)
       default:
         result(FlutterMethodNotImplemented)
       }
@@ -120,6 +127,16 @@ import UniformTypeIdentifiers
           return
         }
         NativeOps.saveFile(name: name, data: data, result: result)
+      case "appendPrivateFile":
+        let args = call.arguments as? [String: Any]
+        let name = args?["name"] as? String ?? ""
+        let text = args?["text"] as? String ?? ""
+        let maxLines = args?["maxLines"] as? Int ?? 0
+        result(NativeOps.appendPrivateFile(name: name, text: text, maxLines: maxLines))
+      case "readPrivateFile":
+        let args = call.arguments as? [String: Any]
+        let name = args?["name"] as? String ?? ""
+        result(NativeOps.readPrivateFile(name: name))
       case "shareText":
         let args = call.arguments as? [String: Any]
         NativeOps.shareText(args?["text"] as? String ?? "")
@@ -201,6 +218,20 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
   private var connectTimer: DispatchWorkItem?
   private var pendingPermResults: [FlutterResult] = []
 
+  /// 写队列：CoreBluetooth 同一时刻只允许一个未完成写，这里把心跳/升级数据块串行化
+  /// （与 Android BleManager 的写队列语义一致）
+  private struct WriteTask {
+    let ch: CBCharacteristic
+    let data: Data
+    let withoutResponse: Bool
+    let key: String
+    let result: FlutterResult
+  }
+  private var writeQueue: [WriteTask] = []
+  private var writing = false
+  private var writeGeneration = 0
+  private var writeTimer: DispatchWorkItem?
+
   override init() {
     super.init()
     // queue 为 nil 时回调在主线程，符合 Flutter 通道线程要求
@@ -230,10 +261,6 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
       // 通道尚未就绪（如页面重建期间）先缓存，避免丢事件
       pendingEvents.append(event)
     }
-  }
-
-  private func emitError(_ reason: String) {
-    emit(["type": "writeError", "reason": reason])
   }
 
   /* ---------------- 权限与状态 ---------------- */
@@ -291,15 +318,62 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     // 结果通过 centralManagerDidUpdateState 回调返回。
   }
 
+  /* ---------------- 系统已配对 / 历史设备 ---------------- */
+
+  /// 读取"系统已配对设备"（返回结构与 Android bondedDevices 一致：mac / name / type）。
+  ///
+  /// iOS 没有查询系统配对列表的 API：这里用「App 历史连接记录 + CoreBluetooth 系统缓存」近似——
+  /// 从 UserDefaults 读取 Dart 侧持久化的 history（mac 即 CBPeripheral.identifier），
+  /// 再经 retrievePeripherals(withIdentifiers:) 取系统仍认识的外设，
+  /// 供「系统已配对设备」列表与「启动/回前台自动连接」复用。
+  func bondedDevices() -> [[String: Any]] {
+    guard CBManager.authorization == .allowedAlways else { return [] }
+    guard let raw = UserDefaults.standard.string(forKey: "history"),
+      let data = raw.data(using: .utf8),
+      let obj = try? JSONSerialization.jsonObject(with: data),
+      let list = obj as? [[String: Any]]
+    else { return [] }
+    var ids: [UUID] = []
+    var nameByMac: [String: String] = [:]
+    for item in list {
+      guard let mac = item["mac"] as? String, let uuid = UUID(uuidString: mac) else { continue }
+      if nameByMac[mac.uppercased()] == nil {
+        ids.append(uuid)
+        nameByMac[mac.uppercased()] = (item["name"] as? String) ?? ""
+      }
+    }
+    if ids.isEmpty { return [] }
+    var out: [[String: Any]] = []
+    for p in central.retrievePeripherals(withIdentifiers: ids) {
+      let mac = p.identifier.uuidString
+      let cached = nameByMac[mac.uppercased()] ?? ""
+      var name = cached
+      if let n = p.name, !n.isEmpty {
+        name = n
+      }
+      out.append([
+        "mac": mac,
+        "name": name,
+        "type": 2, // 2 = BLE（与 Android BluetoothDevice.DEVICE_TYPE_LE 对应）
+      ])
+    }
+    return out
+  }
+
   /* ---------------- 扫描 ---------------- */
 
   func startScan(durationSec: Int) {
-    let auth = CBManager.authorization
-    if auth == .denied || auth == .restricted {
+    // 与 Android 对齐：先判蓝牙开关，再判权限（未授权时系统不给出开关状态，按权限问题上报）
+    let st = central.state
+    if st == .poweredOff || st == .unsupported || st == .resetting {
+      emit(["type": "bluetoothOff"])
+      return
+    }
+    if CBManager.authorization != .allowedAlways {
       emit(["type": "scanStopped", "reason": "NO_PERMISSION"])
       return
     }
-    guard central.state == .poweredOn else {
+    guard st == .poweredOn else {
       emit(["type": "bluetoothOff"])
       return
     }
@@ -386,12 +460,17 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
   /* ---------------- 连接 ---------------- */
 
   func connect(identifier: String) {
-    let auth = CBManager.authorization
-    if auth == .denied || auth == .restricted {
+    // 与 Android 对齐：先判蓝牙开关，再判权限（未授权时系统不给出开关状态，按权限问题上报）
+    let st = central.state
+    if st == .poweredOff || st == .unsupported || st == .resetting {
+      emit(["type": "bluetoothOff"])
+      return
+    }
+    if CBManager.authorization != .allowedAlways {
       emit(["type": "connectError", "reason": "NO_PERMISSION"])
       return
     }
-    guard central.state == .poweredOn else {
+    guard st == .poweredOn else {
       emit(["type": "bluetoothOff"])
       return
     }
@@ -420,6 +499,8 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     writeFallback = false
     mtu = 23
     manualClose = false
+    // 旧连接上挂起的写立即以 NOT_CONNECTED 结束（与 Android connect 里的 closeGatt 对齐）
+    drainWrites(reason: "NOT_CONNECTED")
     peripheral = target
     target.delegate = self
 
@@ -469,8 +550,13 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     self.peripheral = nil
     connectTimer?.cancel()
     connectTimer = nil
-    if was || !manualClose {
+    // 断开后挂起的写永远等不到完成回调，立即以 NOT_CONNECTED 结束（与 Android closeGatt 对齐）
+    drainWrites(reason: "NOT_CONNECTED")
+    if was {
       emit(["type": "disconnected", "reason": manualClose ? "manual" : "lost"])
+    } else if !manualClose {
+      // 连接尚未建立就断开：统一按 connectError 上报（与 Android 对齐）
+      emit(["type": "connectError", "reason": "CONNECT_FAIL"])
     }
   }
 
@@ -488,8 +574,8 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
 
   func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
     guard peripheral === self.peripheral else { return }
-    if let error = error {
-      failConnect(reason: "DISCOVER_FAIL: \(error.localizedDescription)")
+    if error != nil {
+      failConnect(reason: "DISCOVER_FAIL")
       return
     }
     let services = peripheral.services ?? []
@@ -547,6 +633,8 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
       "writeChar": writeChar,
       "writeFallback": writeFallback,
     ])
+    // 连接建立后读取一次真实 RSSI（与 Android readRemoteRssi 对齐）
+    peripheral.readRSSI()
   }
 
   /// 选择下行写通道：FF21 → FF01 → 任意可写特征（与 Android 端一致）
@@ -560,20 +648,30 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     writeFallback = picked != nil && picked != BleCentral.writeCandidates[0]
   }
 
-  /// 订阅通知特征；逐个上报 subscribed 事件（与 Android 端事件结构一致）
+  /// 订阅通知特征；逐个上报 subscribed 事件（与 Android 端事件结构一致）。
+  /// 优先订阅目标服务（FF00/FF12/FF20）内的可通知特征或短 UUID 为 ff02/ff06/ff07/ff14/ff22 的特征；
+  /// 没有则退化为"所有可通知/可指示特征"（与 Android fallback 对齐）。
   private func subscribeNotifyTargets(_ peripheral: CBPeripheral) {
     subscribedChars.removeAll()
-    var targets: [String] = []
-    var seen = Set<String>()
+    var preferred: [String] = []
+    var fallback: [String] = []
     for svc in knownServices {
       let inTarget = BleCentral.targetServiceShorts.contains(BleCentral.shortUuid(svc.uuid).lowercased())
       for ch in svc.characteristics ?? [] {
         guard ch.properties.contains(.notify) || ch.properties.contains(.indicate) else { continue }
         let short = BleCentral.shortUuid(ch.uuid).lowercased()
         if inTarget || BleCentral.notifyTargets.contains(short) {
-          if seen.insert(short).inserted { targets.append(short) }
+          preferred.append(short)
+        } else {
+          fallback.append(short)
         }
       }
+    }
+    let source = preferred.isEmpty ? fallback : preferred
+    var targets: [String] = []
+    var seen = Set<String>()
+    for t in source where seen.insert(t).inserted {
+      targets.append(t)
     }
     if targets.isEmpty {
       emit([
@@ -585,8 +683,19 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
       ])
       return
     }
+    var failed: [String] = []
     for t in targets {
-      guard let ch = chars[t] else { continue }
+      guard let ch = chars[t] else {
+        failed.append("\(t)(未找到特征)")
+        emit([
+          "type": "subscribed",
+          "char": t,
+          "ok": false,
+          "chars": subscribedChars,
+          "failed": failed,
+        ])
+        continue
+      }
       peripheral.setNotifyValue(true, for: ch)
       subscribedChars.append(t)
       emit([
@@ -594,7 +703,7 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         "char": t,
         "ok": true,
         "chars": subscribedChars,
-        "failed": [String](),
+        "failed": failed,
       ])
     }
   }
@@ -635,8 +744,18 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     didWriteValueFor characteristic: CBCharacteristic,
     error: Error?
   ) {
+    guard peripheral === self.peripheral else { return }
     if let error = error {
-      emitError(error.localizedDescription)
+      NSLog("[MeterDebug] 写入失败：\(error.localizedDescription)")
+    }
+    // 写完成回调：推进写队列（与 Android onCharacteristicWrite 对齐）
+    finishHead(ok: error == nil)
+  }
+
+  func peripheral(_ peripheral: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
+    guard peripheral === self.peripheral else { return }
+    if error == nil {
+      emit(["type": "rssi", "rssi": RSSI.intValue])
     }
   }
 
@@ -654,16 +773,27 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     return discovered[uuid]?.name ?? ""
   }
 
-  func write(charShort: String, hex: String) -> [String: Any] {
+  /// 写入一帧（完成后经 MethodChannel 返回结果）。
+  ///
+  /// 与 Android 对齐：写操作统一入队、串行发送，等 didWriteValueFor 写完成后再发下一帧，
+  /// 2 秒写超时清空队列（回调 WRITE_TIMEOUT），避免心跳与升级数据块并发写互相干扰。
+  /// 无响应写（.withoutResponse）系统不会回调完成，写入后即视为完成并推进队列。
+  func write(charShort: String, hex: String, result: @escaping FlutterResult) {
     guard connected, let peripheral = peripheral else {
-      return ["ok": false, "reason": "NOT_CONNECTED"]
+      result(["ok": false, "reason": "NOT_CONNECTED"])
+      return
     }
-    let key = charShort.lowercased().replacingOccurrences(of: "0x", with: "")
-    // 请求的通道不存在时，用本次连接协商出的写通道兜底（FF21 → FF01）
+    let raw = charShort.lowercased()
+    let key = raw.hasPrefix("0x") ? String(raw.dropFirst(2)) : raw
+    // 请求的通道不存在时，用本次连接协商出的写通道兜底（FF21 → FF01 → 任意可写）
     let useKey = chars[key] != nil ? key : writeChar
-    guard let ch = chars[useKey] else { return ["ok": false, "reason": "CHAR_MISSING"] }
+    guard let ch = chars[useKey] else {
+      result(["ok": false, "reason": "CHAR_MISSING"])
+      return
+    }
     guard let data = BleCentral.bytes(hex: hex), !data.isEmpty else {
-      return ["ok": false, "reason": "BAD_HEX"]
+      result(["ok": false, "reason": "BAD_HEX"])
+      return
     }
     // 与 Android 对齐：支持带响应写（.write）时优先带响应，仅支持无响应写时才用 .withoutResponse
     // （对只声明了 WRITE 的特征发无响应写会被外设忽略）
@@ -671,9 +801,68 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
       ch.properties.contains(.writeWithoutResponse)
     let limit = peripheral.maximumWriteValueLength(for: withoutResponse ? .withoutResponse : .withResponse)
     if limit + 3 > mtu { mtu = limit + 3 }
-    if data.count > limit { return ["ok": false, "reason": "TOO_LONG"] }
-    peripheral.writeValue(data, for: ch, type: withoutResponse ? .withoutResponse : .withResponse)
-    return ["ok": true, "char": useKey]
+    if data.count > limit {
+      result(["ok": false, "reason": "TOO_LONG"])
+      return
+    }
+    writeQueue.append(
+      WriteTask(ch: ch, data: data, withoutResponse: withoutResponse, key: useKey, result: result))
+    pumpWrite()
+  }
+
+  private func pumpWrite() {
+    guard !writing else { return }
+    guard connected, let peripheral = peripheral else {
+      drainWrites(reason: "NOT_CONNECTED")
+      return
+    }
+    guard !writeQueue.isEmpty else { return }
+    writing = true
+    let task = writeQueue[0]
+    peripheral.writeValue(task.data, for: task.ch, type: task.withoutResponse ? .withoutResponse : .withResponse)
+    if task.withoutResponse {
+      // 无响应写没有完成回调：直接视为完成，继续下一帧
+      finishHead(ok: true)
+      return
+    }
+    let gen = writeGeneration
+    let work = DispatchWorkItem { [weak self] in
+      guard let self = self else { return }
+      if self.writing && self.writeGeneration == gen {
+        // 写完成回调一直没来：清空队列让上层重试（避免回调错配到下一帧）
+        self.drainWrites(reason: "WRITE_TIMEOUT")
+      }
+    }
+    writeTimer = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(2), execute: work)
+  }
+
+  private func finishHead(ok: Bool, reason: String? = nil) {
+    guard writing else { return }
+    writing = false
+    writeGeneration += 1
+    writeTimer?.cancel()
+    writeTimer = nil
+    guard !writeQueue.isEmpty else { return }
+    let task = writeQueue.removeFirst()
+    if ok {
+      task.result(["ok": true, "char": task.key])
+    } else {
+      task.result(["ok": false, "reason": reason ?? "WRITE_FAIL"])
+    }
+    DispatchQueue.main.async { [weak self] in self?.pumpWrite() }
+  }
+
+  private func drainWrites(reason: String) {
+    writing = false
+    writeGeneration += 1
+    writeTimer?.cancel()
+    writeTimer = nil
+    let pending = writeQueue
+    writeQueue.removeAll()
+    for t in pending {
+      t.result(["ok": false, "reason": reason])
+    }
   }
 
   func disconnect() {
@@ -695,6 +884,9 @@ final class BleCentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     }
     peripheral = nil
     chars.removeAll()
+    writeChar = BleCentral.writeCandidates[0]
+    writeFallback = false
+    drainWrites(reason: "NOT_CONNECTED")
   }
 
   /* ---------------- 工具 ---------------- */
@@ -758,7 +950,7 @@ enum NativeOps {
     }
     pendingPick = result
 
-    // 部署目标为 iOS 15.0，直接使用 UTType 选择器（.data 涵盖 .fot/.bin 等任意文件）
+    // 部署目标为 iOS 15.0，直接使用 UTType 选择器（.data 涵盖 .fot 等任意文件）
     let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.data], asCopy: true)
     picker.delegate = PickerDelegate.shared
     picker.allowsMultipleSelection = false
@@ -824,6 +1016,54 @@ enum NativeOps {
     } catch {
       result(FlutterError(code: "SAVE_FAIL", message: "保存失败：\(error.localizedDescription)", details: nil))
     }
+  }
+
+  /* ---------------- 应用私有文件（持续记录终端日志 mcudebug.ini 等） ---------------- */
+
+  private static func privateFileURL(name: String) -> URL? {
+    guard let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+    else { return nil }
+    let safeName = name.replacingOccurrences(of: "/", with: "_")
+    return dir.appendingPathComponent(safeName)
+  }
+
+  /// 追加写入应用私有文件（不存在时新建）；maxLines > 0 时限制总行数，
+  /// 超过后丢弃最前面的行，只保留最近 maxLines 行。
+  static func appendPrivateFile(name: String, text: String, maxLines: Int = 0) -> Bool {
+    guard let url = privateFileURL(name: name) else { return false }
+    do {
+      try FileManager.default.createDirectory(
+        at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+      if maxLines > 0 {
+        let old = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+        var lines = (old + text).components(separatedBy: "\n")
+        // 每条日志以 \n 结尾，components 末尾多出的空串不算一行
+        if lines.last?.isEmpty == true { lines.removeLast() }
+        if lines.count > maxLines {
+          let kept = lines.suffix(maxLines).joined(separator: "\n") + "\n"
+          try kept.write(to: url, atomically: true, encoding: .utf8)
+          return true
+        }
+      }
+      if FileManager.default.fileExists(atPath: url.path) {
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        try handle.seekToEnd()
+        if let data = text.data(using: .utf8) {
+          try handle.write(contentsOf: data)
+        }
+      } else {
+        try text.write(to: url, atomically: true, encoding: .utf8)
+      }
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  static func readPrivateFile(name: String) -> String? {
+    guard let url = privateFileURL(name: name) else { return nil }
+    return try? String(contentsOf: url, encoding: .utf8)
   }
 
   /* ---------------- 分享 ---------------- */

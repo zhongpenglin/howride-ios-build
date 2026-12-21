@@ -136,7 +136,7 @@ const Map<String, String> _en = <String, String>{
 
   /* ---------------- 主页 ---------------- */
   '蓝牙手机APP主界面': 'Bike BLE App',
-  'BLE 通讯协议 V1.4': 'BLE Protocol V1.4',
+  'BLE 通讯协议 V1.5': 'BLE Protocol V1.5',
   '信息显示': 'Live data',
   '车辆ID': 'Vehicle ID',
   '功能模块': 'Modules',
@@ -253,10 +253,17 @@ const Map<String, String> _en = <String, String>{
       'Permission denied. Enable it manually in system settings.',
   '已进入演示模式': 'Demo mode on',
   '已退出演示模式': 'Demo mode off',
+  '系统已配对设备': 'System paired devices',
+  '系统已配对': 'System paired',
+  '经典蓝牙': 'Classic Bluetooth',
+  '不可用': 'Unavailable',
+  '刷新': 'Refresh',
+  '暂无系统已配对设备。在手机蓝牙设置中配对仪表后，回到本页即可直接连接。':
+      'No system-paired devices. Pair the meter in phone Bluetooth settings, then come back to connect.',
 
   /* ---------------- 日志 ---------------- */
-  '应用运行日志与终端上报日志（0x03），可导出 TXT 或直接分享':
-      'App and terminal logs (0x03). Export as TXT or share directly.',
+  '应用运行日志，可导出 TXT 或直接分享；终端日志（0x03）单独保存在 mcudebug 文件':
+      'App logs can be exported as TXT or shared; terminal logs (0x03) are saved separately in the mcudebug file.',
   '分享日志': 'Share log',
   '保存为 TXT': 'Save as TXT',
   '清空日志': 'Clear logs',
@@ -290,6 +297,8 @@ const Map<String, String> _en = <String, String>{
   '档位 −': 'Gear −',
   '复位': 'Reset',
   '复位（扩展命令）': 'Reset (extended)',
+  '设备绑定': 'Bind device',
+  '设备解绑': 'Unbind device',
   '需确认': 'confirm required',
   '确定要{name}吗？': 'Send "{name}"?',
   '该指令会改变终端运行状态，请确认现场安全。':
@@ -323,8 +332,8 @@ const Map<String, String> _en = <String, String>{
   '重新同步': 'Resync',
   '协议命令配置': 'Protocol command config',
   '请求命令': 'Info request',
-  '协议 V1.4 已把「请求故障码」与「车辆设置」分别定为 CMD 0x04 / 0x05，两者不再撞码；终端另有约定时可在 core/protocol/commands.dart 的 ProtocolConfig 中调整。':
-      'Protocol V1.4 assigns "request faults" to CMD 0x04 and "vehicle settings" to 0x05, so they no longer collide. If your terminal differs, adjust ProtocolConfig in core/protocol/commands.dart.',
+  '协议 V1.5 已把所有帧的数据域首字节统一为 SEQ（0x04/0x05/0x06 下行帧均携带 SEQ，上行 0x06 为车辆设置整包 19 字段）；终端另有约定时可在 core/protocol/commands.dart 的 ProtocolConfig 中调整。':
+      'Protocol V1.5 uses SEQ as the first data byte of every frame (0x04/0x05/0x06 TX frames all carry SEQ; RX 0x06 reports the full 19-field vehicle settings). If your terminal differs, adjust ProtocolConfig in core/protocol/commands.dart.',
   '正在同步终端设置…': 'Syncing terminal settings…',
   '已同步终端设置 {n} 项': '{n} settings synced from terminal',
   '已从终端同步 {n} 项设置': 'Synced {n} settings from the terminal',
@@ -332,8 +341,8 @@ const Map<String, String> _en = <String, String>{
   '终端未回传设置（固件可能不支持读取）':
       'The terminal returned no settings (firmware may not support reading)',
   '同步失败：{e}': 'Sync failed: {e}',
-  '进入本页会自动向终端索取设置（协议 V1.4 CMD 0x06），终端未应答时可直接在下方填写参数。':
-      'Entering this page requests the settings from the terminal (CMD 0x06, protocol V1.4). If the terminal does not answer, fill the parameters below directly.',
+  '进入本页会自动向终端索取设置（协议 V1.5 CMD 0x06），终端未应答时可直接在下方填写参数。':
+      'Entering this page requests the settings from the terminal (CMD 0x06, protocol V1.5). If the terminal does not answer, fill the parameters below directly.',
 
   /* ---------------- 软件升级 ---------------- */
   '导入升级包并完成七项校验，按 0xE1→0xE2→0xE3→0xE4 时序下发。':
@@ -428,6 +437,7 @@ const Map<String, String> _en = <String, String>{
   '导出协议数据': 'Export frames',
   '清空发送历史': 'Clear send history',
   '日志已导出：{p}': 'Log exported: {p}',
+  'mcudebug.ini 已导出：{p}': 'mcudebug.ini exported: {p}',
   '协议数据已导出：{p}': 'Frames exported: {p}',
   '导出失败，请检查存储权限': 'Export failed, check storage permission',
   '清空运行日志？': 'Clear logs?',
@@ -498,8 +508,8 @@ const Map<String, String> _en = <String, String>{
       'No third-party Flutter plugins: Bluetooth, file picking, preferences and settings jumps are all implemented natively over MethodChannel/EventChannel.',
   'APP 不上传任何数据：设备列表、参数、日志、升级包全部留在本机；导出的文件由系统文件选择器决定保存位置。':
       'The app uploads nothing: devices, parameters, logs and packages stay on the device. Export locations are chosen by the system file picker.',
-  '协议实现依据《仪表APP调试工具 BLE 通讯协议 V1.4》；命令码与协议正文一致，终端另有约定时可在 ProtocolConfig 中调整，详见《交付说明》第 3 章。':
-      'Implements BLE Protocol V1.4. Command codes follow the spec; if your terminal differs, adjust ProtocolConfig — see the delivery notes.',
+  '协议实现依据《仪表APP调试工具 BLE 通讯协议 V1.5》；命令码与协议正文一致，终端另有约定时可在 ProtocolConfig 中调整，详见《交付说明》第 3 章。':
+      'Implements BLE Protocol V1.5. Command codes follow the spec; if your terminal differs, adjust ProtocolConfig — see the delivery notes.',
   'A5 5A 05 EA 01 01 AA 96（示例：握手帧）': 'A5 5A 05 EA 01 01 AA 96 (example: handshake)',
   'APP → MCU 帧头为 A5 5A，TYPE 固定 0xEA，末字节为校验和；': 'APP → MCU header is A5 5A, TYPE is fixed 0xEA, the last byte is the checksum;',
   'CMD 0x03 · 0xF0 · 需确认': 'CMD 0x03 · 0xF0 · confirm',
@@ -554,7 +564,7 @@ const Map<String, String> _en = <String, String>{
   '按当前协议下发指令，单次下发，不提供长按连发。': 'Commands follow the current protocol, one per tap, no press-and-hold.',
   '按键': 'Keys',
   '提示：手动发送不做协议封装，仅按字节原样写入；': 'Note: manual send writes raw bytes without protocol framing;',
-  '支持 .bin / .hex / .fot，单包不超过 512 KB': 'Supports .bin / .hex / .fot, up to 512 KB per package',
+  '仅支持 .fot，单包不超过 512 KB': 'Supports .fot only, up to 512 KB per package',
   '故障列表': 'Faults',
   '故障码由终端上报，清除指令仅通知终端清理记录，不会修复实际故障；': 'Codes come from the terminal; clearing only drops the records and does not fix the fault;',
   '数据域': 'Data field',
@@ -568,7 +578,7 @@ const Map<String, String> _en = <String, String>{
   '最后读取': 'Last read',
   '未识别': 'Unrecognized',
   '未读取': 'Not read',
-  '未连接设备，可以浏览与预填参数，但保存不会下发。': 'No device: you can browse and fill parameters, but saving will not send them.',
+  '未连接设备，可以浏览与预填参数，但修改不会下发。': 'No device: you can browse and fill parameters, but changes will not be sent.',
   '未连接设备，无法读取故障码。可返回主页连接终端或使用演示设备。': 'No device connected, cannot read faults. Connect on the home page or use the demo device.',
   '未连接设备，清除指令未下发': 'No device connected, clear command not sent',
   '未连接设备，点击按键会提示「未下发」，不会伪造执行结果。': 'Without a device, keys report "not sent" instead of faking a result.',
@@ -601,7 +611,7 @@ const Map<String, String> _en = <String, String>{
   '请输入至少 5 字节的完整帧': 'Enter a complete frame of at least 5 bytes',
   '读取中': 'Reading',
   '读取完成，终端未上报故障码': 'Read finished, no fault code reported',
-  '车身参数需连接设备后设置，仅下发发生变更的项。': 'Body parameters require a device; only changed items are sent.',
+  '修改参数后立即下发到终端（协议 3.2.1.5 一帧一项）。': 'Each change is sent to the terminal immediately (Protocol 3.2.1.5, one item per frame).',
   '输入完整帧 HEX（含 2 字节帧头与校验和）': 'Enter a complete frame in HEX (2-byte header and checksum included)',
   '运行日志已导出': 'Logs exported',
   '连接终端并完成握手后，这里会按时间倒序显示每一帧的解析结果': 'After connecting and handshaking, decoded frames appear here in reverse time order',
@@ -669,27 +679,30 @@ const Map<String, String> _en = <String, String>{
   '此软件由深圳市浩科智联有限公司开发': 'This software is developed by Shenzhen Haoke Zhilian Co., Ltd.',
   '该模块用于协议级调试，请输入密码后进入。': 'This module is for protocol-level debugging. Enter the password to continue.',
   '配置导入导出': 'Configuration import & export',
-  '把当前 18 项参数保存为 TXT（人可读、程序可解析），或导入已有配置快速恢复，适合批量生产与售后维护。导入只更新界面值，确认无误后点底部「保存设置」下发。': 'Save the current 18 parameters as a TXT file (human readable, machine parsable) or import an existing configuration to restore settings quickly. Useful for batch production and after-sales service. Importing only updates the on-screen values; tap "Save settings" at the bottom to send them.',
+  '把当前 18 项参数保存为 TXT（人可读、程序可解析），或导入已有配置快速恢复，适合批量生产与售后维护。导入后的变更项会立即下发到终端。': 'Save the current 18 parameters as a TXT file (human readable, machine parsable) or import an existing configuration to restore settings quickly. Useful for batch production and after-sales service. Imported changes are sent to the terminal immediately.',
   '保存 TXT': 'Save TXT',
   '导入 TXT': 'Import TXT',
   '分享 TXT': 'Share TXT',
   '保存失败，请检查存储权限': 'Save failed, please check storage permission',
   '已保存：{p}': 'Saved: {p}',
   '分享失败，请改用「保存 TXT」': 'Share failed, use "Save TXT" instead',
-  '已导入 {n} 项，确认后点「保存设置」下发': 'Imported {n} item(s); tap "Save settings" to apply',
+  '已导入 {n} 项': 'Imported {n} item(s)',
+  '已导入 {n} 项并下发': 'Imported {n} item(s) and sent',
+  '已导入 {n} 项（未连接终端，暂未下发）': 'Imported {n} item(s) (not connected, not sent yet)',
   '导入结果': 'Import result',
-  '已应用 {n} 项（界面值已更新，尚未下发）': 'Applied {n} item(s) (on-screen values updated, not sent yet)',
+  '已应用 {n} 项（界面值已更新）': 'Applied {n} item(s) (on-screen values updated)',
   '另有 {n} 项被拒绝': '{n} more item(s) rejected',
   '文件中含协议未定义的编号：{k}': 'File contains codes not defined by the protocol: {k}',
   '未做任何修改，原有参数保持不变。': 'Nothing changed; existing parameters were kept.',
-  '确认无误后，点底部「保存设置」把改动下发到终端。': 'When ready, tap "Save settings" at the bottom to send the changes to the terminal.',
+  '变更项已逐项下发到终端。': 'Changed items have been sent to the terminal one by one.',
+  '变更项暂未下发。': 'Changed items have not been sent.',
   '知道了': 'Got it',
   '扫描结束：未发现带名称的设备（已屏蔽 {n} 台无名称设备）': 'Scan finished: no named device found ({n} unnamed device(s) hidden)',
   '车辆配置保存失败，请检查存储权限': 'Failed to save vehicle configuration, please check storage permission',
   '车辆配置已保存：{p}': 'Vehicle configuration saved: {p}',
   '车辆配置已分享': 'Vehicle configuration shared',
   '文件里没有可识别的参数行（示例：P01=0）': 'No recognizable parameter line in the file (example: P01=0)',
-  '已导入车辆配置 {n} 项，待确认后下发': 'Imported {n} vehicle parameter(s), pending confirmation',
+  '已导入车辆配置 {n} 项': 'Imported {n} vehicle parameter(s)',
   '车辆配置导入失败：没有可应用的参数': 'Vehicle configuration import failed: no applicable parameter',
   '文件为空或无法读取': 'File is empty or unreadable',
   '已屏蔽 {n} 台无名称设备（列表只显示有名称的设备）': '{n} unnamed device(s) hidden (only named devices are listed)',
@@ -716,6 +729,14 @@ const Map<String, String> _tw = <String, String>{
   '主页': '主頁',
   '系统设置': '系統設定',
   '蓝牙连接': '藍牙連線',
+  '系统已配对设备': '系統已配對裝置',
+  '系统已配对': '系統已配對',
+  '经典蓝牙': '經典藍牙',
+  '不可用': '無法使用',
+  '刷新': '重新整理',
+  '打开系统蓝牙设置': '打開系統藍牙設定',
+  '暂无系统已配对设备。在手机蓝牙设置中配对仪表后，回到本页即可直接连接。':
+      '暫無系統已配對裝置。在手機藍牙設定中配對儀表後，回到本頁即可直接連線。',
   '按键操作': '按鍵操作',
   '车辆设置': '車輛設定',
   '软件升级': '軟體升級',
@@ -747,6 +768,7 @@ const Map<String, String> _tw = <String, String>{
   '调试时保持屏幕常亮': '除錯時保持螢幕恆亮',
   '存储管理': '儲存管理',
   '导出日志': '匯出日誌',
+  'mcudebug.ini 已导出：{p}': 'mcudebug.ini 已匯出：{p}',
   '清空日志': '清除日誌',
   '设备信息': '裝置資訊',
   '权限管理': '權限管理',
@@ -790,6 +812,8 @@ const Map<String, String> _tw = <String, String>{
   '扫描结束：未发现设备': '掃描結束：未發現裝置',
   '扫描结束：共发现 {n} 台设备': '掃描結束：共發現 {n} 台裝置',
   '日志已分享': '日誌已分享',
+  '设备绑定': '裝置綁定',
+  '设备解绑': '裝置解綁',
 };
 
 /// 其他语言的常用界面词条（未覆盖项回退英文）

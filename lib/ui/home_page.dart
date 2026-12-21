@@ -10,7 +10,7 @@
 /// V2.1（本次）：
 /// * 一页显示：留白与字号整体收紧，车身图高度吃掉剩余空间
 ///   （见 [_kFixedRowsHeight]），360×640 逻辑像素下无需滚动即可看全六项功能；
-/// * 副标题协议版本随通讯升级改为 V1.4；
+/// * 副标题协议版本随通讯升级改为 V1.5；
 /// * 「厂家调试」更名为「工厂模式」（功能、入口、密码均不变）。
 library;
 
@@ -144,7 +144,7 @@ class HomePage extends StatelessWidget {
                 ),
                 const SizedBox(height: 2),
                 Text(
-                  '${t('BLE 通讯协议 V1.4')} · '
+                  '${t('BLE 通讯协议 V1.5')} · '
                   '${c.isDemo ? t('演示模式') : t('实机模式')}',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,

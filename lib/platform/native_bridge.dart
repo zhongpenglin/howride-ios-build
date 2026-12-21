@@ -123,6 +123,38 @@ class NativeBridge {
     }
   }
 
+  /// 追加写入应用私有目录文件（不存在时新建），返回是否成功
+  ///
+  /// 用于持续记录终端下发的调试日志（mcudebug.ini），不依赖公共存储权限。
+  /// [maxLines] > 0 时限制文件总行数：超过后丢弃最前面的行，只保留最近 [maxLines] 行。
+  static Future<bool> appendPrivateFile(String name, String text,
+      {int maxLines = 0}) async {
+    try {
+      final ok = await _ch.invokeMethod<bool>('appendPrivateFile', {
+        'name': name,
+        'text': text,
+        'maxLines': maxLines,
+      });
+      return ok ?? false;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  /// 读取应用私有目录文件全文；不存在或读取失败返回空串
+  static Future<String> readPrivateFile(String name) async {
+    try {
+      return await _ch.invokeMethod<String>('readPrivateFile', {'name': name}) ??
+          '';
+    } on PlatformException {
+      return '';
+    } on MissingPluginException {
+      return '';
+    }
+  }
+
   /// 导出文本文件（CSV / JSON），返回保存路径
   static Future<String?> exportText(String name, String content) =>
       saveFile(name, utf8.encode(content));

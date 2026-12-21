@@ -156,7 +156,7 @@ class _LogPanelState extends State<LogPanel> {
             padding: const EdgeInsets.only(top: 4, bottom: 8),
             child: PageHead(
               title: t('日志打印'),
-              sub: t('应用运行日志与终端上报日志（0x03），可导出 TXT 或直接分享'),
+              sub: t('应用运行日志，可导出 TXT 或直接分享；终端日志（0x03）单独保存在 mcudebug 文件'),
             ),
           ),
         Padding(

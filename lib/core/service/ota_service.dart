@@ -104,6 +104,9 @@ class OtaService {
 
   bool get running => _running;
 
+  /// 连续写失败达到该次数才终止升级（单次失败等待终端重新索块后重发）
+  static const int _maxBlockFailures = 5;
+
   /// 中止标记：置位后立即唤醒等待中的索块/回执，并按协议发 0xE4(1) 异常退出
   void abort() {
     _abort = true;
@@ -145,7 +148,8 @@ class OtaService {
     final done = <int>{}; // 已成功下发的块号（重传不重复计数）
     var sent = 0; // 已下发的有效字节数
     var entered = false; // MCU 已允许进入升级模式
-    var endSent = false; // 已发出 0xE4(0)，之后无需再补发异常退出
+    var endSent = false; // 已发出 0xE4(0) 或终端已主动结束升级，之后无需再补发 0xE4(1)
+    var blockFailures = 0; // 连续下发失败次数（成功一次清零），达到上限才判定异常
 
     void report(OtaStage stage, int percent, String msg) {
       onProgress?.call(OtaProgress(
@@ -161,6 +165,8 @@ class OtaService {
     Completer<_BlockReq>? waiter;
     var awaitingResult = false;
     final resultReady = Completer<int>();
+    // 传输途中终端主动上报的结果码（如固件写 flash 失败），说明它已自行退出升级模式
+    final earlyResult = Completer<int>();
 
     final sub = link.uplink.listen((f) {
       if (f.toMcu) return;
@@ -175,15 +181,33 @@ class OtaService {
           queue.add(req);
         }
       } else if (f.cmd == BikeCmd.upOtaResult) {
-        // 只认 0xE4 发出后的结果回执，避免把残留/提前到达的帧当成最终结果
-        if (!awaitingResult) return;
         final m = BikeParsers.otaResult(f);
         if (m == null) return;
-        if (!resultReady.isCompleted) resultReady.complete(m['code'] as int);
+        final code = m['code'] as int;
+        if (!awaitingResult) {
+          // 还没发 0xE4 就收到升级结果：终端在传输途中主动报错并退出了升级模式。
+          // 必须立即以真实原因失败（此前直接丢弃，只能等 nextBlock 8 秒超时）；
+          // 只在已进入升级模式后采信，避免把上一轮残留帧误判成此次失败。
+          if (!entered || earlyResult.isCompleted) return;
+          endSent = true; // 终端已自行结束升级，catch 里不再补发 0xE4(1)
+          earlyResult.complete(code);
+          return;
+        }
+        if (!resultReady.isCompleted) resultReady.complete(code);
       }
     });
 
+    BikeProtoException resultFailure(int code) => BikeProtoException(
+          code == OtaResultCode.ok
+              ? '终端提前结束升级'
+              : '终端返回失败：${OtaResultCode.textOf(code)}',
+        );
+    final earlyFailFuture = earlyResult.future.then<_BlockReq>((code) {
+      throw resultFailure(code);
+    });
+
     Future<_BlockReq> nextBlock(Duration timeout) {
+      if (earlyResult.isCompleted) return earlyFailFuture;
       if (queue.isNotEmpty) return Future<_BlockReq>.value(queue.removeAt(0));
       final w = Completer<_BlockReq>();
       waiter = w;
@@ -195,6 +219,7 @@ class OtaService {
       return Future.any<_BlockReq>(<Future<_BlockReq>>[
         w.future,
         abortSignal.future.then<_BlockReq>((_) => throw const _OtaAborted()),
+        earlyFailFuture,
       ]).whenComplete(() {
         t.cancel();
         if (waiter == w) waiter = null;
@@ -251,7 +276,21 @@ class OtaService {
         final chunk = pkg.bytes.sublist(from, to);
         // 协议：0xE3 是 MCU 0xE2 索块请求的应答，SEQ 须原样回显请求 SEQ
         final ok = await link.send(BikeBuilders.otaData(req.seq, block, chunk));
-        if (!ok) throw const BikeProtoException('数据块下发失败，链路可能已断开');
+        if (!ok) {
+          // 单次下发失败（典型场景：Android GATT 写忙、写回调超时）不立即终止：
+          // 终端在几百毫秒后会重新请求同一块，届时重发即可；连续失败才判定异常。
+          blockFailures++;
+          if (blockFailures >= _maxBlockFailures) {
+            throw const BikeProtoException('数据块连续下发失败，链路可能已断开');
+          }
+          report(
+            OtaStage.transfer,
+            6 + (sent * 84 / pkg.size).floor(),
+            '第 ${block + 1}/$blocks 块下发失败，等待终端重试',
+          );
+          continue;
+        }
+        blockFailures = 0;
         final first = done.add(block);
         if (first) sent += chunk.length;
         final pct = 6 + (sent * 84 / pkg.size).floor();
@@ -304,12 +343,19 @@ class OtaService {
       );
     } catch (e) {
       final aborted = e is _OtaAborted;
-      // 已进入升级但还没发 0xE4：补发 0xE4(1) 异常退出，避免终端停在升级模式
+      // 已进入升级但还没发 0xE4：补发 0xE4(1) 异常退出，避免终端停在升级模式。
+      // 失败瞬间 GATT 可能仍在忙，立即补发会再次失败，所以间隔重试几次。
       if (entered && !endSent) {
-        try {
-          await link.send(BikeBuilders.otaEnd(link.nextSeq(), aborted: true));
-        } catch (_) {
-          // 链路已断开时无法通知终端，保留原始错误
+        for (var i = 0; i < 3; i++) {
+          try {
+            final endOk = await link.send(
+              BikeBuilders.otaEnd(link.nextSeq(), aborted: true),
+            );
+            if (endOk) break;
+          } catch (_) {
+            // 链路已断开时无法通知终端，保留原始错误
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 150));
         }
       }
       final msg = aborted

@@ -1,9 +1,9 @@
-/// 车辆设置参数定义（协议 3.2.1.9，共 18 项，6 组）
+/// 车辆设置参数定义（协议 V1.5 3.2.1.5，共 18 项，6 组）
 ///
 /// 参数编号与协议 P 码一致（P01…P29，中间缺 P11–P20、P26）；
-/// 下发时 Data0 = 参数编号（1…29），Data1 = 参数值（单字节）。
-/// P04 轮径与 P22 欠压值的 0.1 精度只在界面保留，下发时四舍五入为整数，
-/// 原因见《交付说明》第 4.2 节（协议 Length 固定 5 → 数据域仅 2 字节）。
+/// 下发帧为 SEQ + P 码（Data1）+ 参数值（Data2，单字节），LEN=6。
+/// P04 轮径与 P22 欠压值的 0.1 精度只在界面保留，下发时四舍五入为整数；
+/// P10/P21/P23 的界面选项值与协议编码不同，由 [ParamDef.wireMap] 转换。
 library;
 
 import 'dart:convert';
@@ -30,6 +30,12 @@ class ParamDef {
   final String? note;
   final num defaultValue;
 
+  /// 界面选项值 → 协议下行编码（V1.5）
+  ///
+  /// 例如 P10 界面 3/5 档对应协议编码 0/1；P21 界面 36/48/52V 对应 0/1/2；
+  /// P23 界面 5/6/8/12 磁对应 0/1/2/3。为空时直接下发界面取整值。
+  final Map<num, int>? wireMap;
+
   const ParamDef({
     required this.index,
     required this.name,
@@ -42,17 +48,34 @@ class ParamDef {
     this.options = const <ParamOption>[],
     this.note,
     required this.defaultValue,
+    this.wireMap,
   });
 
   String get code => 'P${index.toString().padLeft(2, '0')}';
 
-  /// 下发值：四舍五入并裁剪到合法区间
+  /// 下发值：裁剪到合法区间后取整；带 [wireMap] 的项换算为协议编码
   int encode(num value) {
     var v = value.round();
     if (v < min) v = min.round();
     if (v > max) v = max.round();
     if (v < 0) v = 0;
     if (v > 255) v = 255;
+    final map = wireMap;
+    if (map != null && map.isNotEmpty) {
+      if (map.containsKey(value)) return map[value]!;
+      if (map.containsKey(v)) return map[v]!;
+      // 非标准选项：就近取一个选项编码，避免下发非法值
+      num best = map.keys.first;
+      var bestDiff = (best - value).abs().toDouble();
+      for (final k in map.keys) {
+        final d = (k - value).abs().toDouble();
+        if (d < bestDiff) {
+          bestDiff = d;
+          best = k;
+        }
+      }
+      return map[best]!;
+    }
     return v;
   }
 
@@ -235,6 +258,7 @@ class ParamCatalog {
         ParamOption(3, '3 档'),
         ParamOption(5, '5 档'),
       ],
+      wireMap: <num, int>{3: 0, 5: 1},
       defaultValue: 5,
     ),
     ParamDef(
@@ -248,6 +272,7 @@ class ParamCatalog {
         ParamOption(8, '8 磁'),
         ParamOption(12, '12 磁'),
       ],
+      wireMap: <num, int>{5: 0, 6: 1, 8: 2, 12: 3},
       defaultValue: 8,
     ),
     ParamDef(
@@ -272,6 +297,7 @@ class ParamCatalog {
         ParamOption(48, '48V'),
         ParamOption(52, '52V'),
       ],
+      wireMap: <num, int>{36: 0, 48: 1, 52: 2},
       defaultValue: 48,
     ),
     ParamDef(
@@ -334,7 +360,8 @@ class ParamCatalog {
 
   /// 交叉校验：返回空列表表示通过
   ///
-  /// * P22 欠压值必须落在 P21−12 ~ P21 之间（协议 3.2.1.9 备注）
+  /// * P22 欠压值必须落在 P21−12 ~ P21 之间：V1.5 文档写 P21−6~P21，
+  ///   但实机回传的欠压差值可达 8（48V → 40V），APP 暂按更宽的 −12 兜底；
   /// * P06 只在 5S 协议（P27 = 1）下生效
   static List<String> validate(Map<String, num> values) {
     final errs = <String>[];
@@ -439,8 +466,8 @@ class ParamTxt {
 /// 车辆配置 TXT 的导入结果
 ///
 /// 供界面组织提示：成功应用几项、哪些编号不认识、哪些值被拒（含原因）。
-/// 导入**只改界面值**并标脏，真正下发仍要点「保存设置」，
-/// 避免选错文件时把整车参数悄悄写进终端。
+/// 导入只负责应用界面值并标脏，已连接时由界面调用 `pushDirtyParams`
+/// 逐项下发（协议 V1.5 3.2.1.5 一帧一项）。
 class ParamsImportResult {
   final int applied;
   final int matched;

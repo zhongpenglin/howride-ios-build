@@ -1,7 +1,7 @@
 name: bike_app
 description: HowRide —— 两轮车终端蓝牙调试工具（Android / iOS 双端 Flutter 实现）
 publish_to: 'none'
-version: 2.1.7+11
+version: 1.0.6+23
 
 environment:
   sdk: '>=3.6.0 <4.0.0'

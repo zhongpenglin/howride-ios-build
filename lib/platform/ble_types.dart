@@ -17,6 +17,9 @@ enum BleEventType {
 
   /// 单个通知特征的 CCCD 订阅结果（ok=false 表示收不到通知）
   subscribed,
+
+  /// 连接建立后读到的真实 RSSI
+  rssi,
 }
 
 class BleEvent {
@@ -65,6 +68,26 @@ class BleEvent {
     this.writeChar,
     this.writeFallback,
   });
+}
+
+/// 系统蓝牙设置里已配对的设备（Android bondedDevices）
+class BondedDevice {
+  final String mac;
+  final String name;
+
+  /// 0 未知 / 1 经典蓝牙 / 2 BLE / 3 双模（Android BluetoothDevice.type）
+  final int type;
+
+  const BondedDevice({required this.mac, required this.name, this.type = 0});
+
+  /// Android BluetoothDevice.type 取值
+  static const int typeUnknown = 0;
+  static const int typeClassic = 1;
+  static const int typeBle = 2;
+  static const int typeDual = 3;
+
+  /// 纯经典蓝牙（耳机/音箱等），无法走 BLE GATT 连接
+  bool get isClassic => type == typeClassic;
 }
 
 class PermState {
@@ -129,6 +152,9 @@ abstract class BlePlatform {
   Future<void> startScan(int durationSec);
   Future<void> stopScan();
 
+  /// 读取系统蓝牙中已配对的设备列表（Android；其他平台返回空列表）
+  Future<List<BondedDevice>> bondedDevices();
+
   Future<void> connect(String mac);
   Future<void> disconnect();
 
@@ -167,6 +193,9 @@ class UnsupportedBlePlatform implements BlePlatform {
 
   @override
   Future<void> stopScan() async {}
+
+  @override
+  Future<List<BondedDevice>> bondedDevices() async => const <BondedDevice>[];
 
   @override
   Future<void> connect(String mac) async {}

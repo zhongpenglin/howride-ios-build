@@ -1,4 +1,6 @@
-/// 命令构造器（APP → MCU），严格按协议 V1.4 的字节布局
+/// 命令构造器（APP → MCU），严格按协议 V1.5 的字节布局
+///
+/// V1.5 起所有下行帧的数据域均以 SEQ 开头（0x04/0x05/0x06 也不再例外）。
 library;
 
 import 'commands.dart';
@@ -22,11 +24,11 @@ class BikeBuilders {
   static BikeFrame control(int seq, int action) =>
       BikeFrame(true, BikeCmd.downControl, <int>[seq & 0xFF, action & 0xFF]);
 
-  /// 0x05 车辆设置（写入）：参数编号 + 参数值（无 SEQ，LEN=5，整帧 8 字节）
+  /// 0x05 车辆设置（写入）：SEQ + P 码 + 参数值（LEN=6，整帧 9 字节）
   ///
-  /// 协议 3.2.1.9 的 Length 固定 5，数据域只有 2 字节，因此参数值按单字节
-  /// 整数下发（P04/P22 的 0.1 精度只在界面上保留，下发时四舍五入）。
-  static BikeFrame paramSet(int paramCode, int value,
+  /// 协议 3.2.1.5：Data0=SEQ，Data1=P 码，Data2=参数值。参数值按单字节整数
+  /// 下发（P04/P22 的 0.1 精度只在界面上保留，下发时四舍五入）。
+  static BikeFrame paramSet(int seq, int paramCode, int value,
       {ProtocolConfig config = ProtocolConfig.standard}) {
     if (paramCode < 1 || paramCode > 0xFF) {
       throw BikeProtoException('参数编号非法：$paramCode');
@@ -37,17 +39,17 @@ class BikeBuilders {
     return BikeFrame(
       true,
       config.paramsCmd,
-      <int>[paramCode & 0xFF, value & 0xFF],
-      hasSeq: false,
+      <int>[seq & 0xFF, paramCode & 0xFF, value & 0xFF],
     );
   }
 
-  /// 0x06 请求命令：请求内容 + 开始/关闭（无 SEQ，LEN=5，整帧 8 字节）
+  /// 0x06 请求命令：SEQ + 请求内容 + 开始/关闭（LEN=6，整帧 9 字节）
   ///
-  /// 协议 3.2.1.9：Data0 = 1 电量速度 / 2 车辆设置 / 3 日志 / 4 车身原始帧，
-  /// Data1 = 1 开始、0 关闭。终端按 Data0 决定回哪类数据：
-  /// 车辆设置走上行 0x06（一帧一项），日志走 0x03，车身帧走 0x02。
+  /// 协议 3.2.1.6：Data1 = 1 电量速度 / 2 车辆设置 / 3 日志 / 4 车身原始帧，
+  /// Data2 = 1 开始、0 关闭。终端按 Data1 决定回哪类数据：
+  /// 车辆设置走上行 0x06（整包 19 字段），日志走 0x03，车身帧走 0x02。
   static BikeFrame requestInfo(
+    int seq,
     int target, {
     bool start = true,
     ProtocolConfig config = ProtocolConfig.standard,
@@ -58,32 +60,31 @@ class BikeBuilders {
     return BikeFrame(
       true,
       config.requestCmd,
-      <int>[target & 0xFF, start ? 0x01 : 0x00],
-      hasSeq: false,
+      <int>[seq & 0xFF, target & 0xFF, start ? 0x01 : 0x00],
     );
   }
 
-  /// 请求故障码：类别字（无 SEQ，LEN=4）
+  /// 请求故障码：SEQ + 类别字（LEN=5）
   static BikeFrame faultRequest(
+    int seq,
     int category, {
     ProtocolConfig config = ProtocolConfig.standard,
   }) =>
       BikeFrame(
         true,
         config.faultRequestCmd,
-        <int>[category & 0xFF],
-        hasSeq: false,
+        <int>[seq & 0xFF, category & 0xFF],
       );
 
-  /// 清除故障码：按 [ProtocolConfig.faultClearData] 下发（无 SEQ）
-  static BikeFrame faultClear({
+  /// 清除故障码：SEQ + [ProtocolConfig.faultClearData] 下发
+  static BikeFrame faultClear(
+    int seq, {
     ProtocolConfig config = ProtocolConfig.standard,
   }) =>
       BikeFrame(
         true,
         config.faultClearCmd,
-        List<int>.from(config.faultClearData),
-        hasSeq: false,
+        <int>[seq & 0xFF, ...config.faultClearData],
       );
 
   /// 0xE1 请求进入升级：SEQ + 0x88

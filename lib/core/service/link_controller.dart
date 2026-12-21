@@ -117,6 +117,10 @@ class LinkController {
   bool get handshaked => _state == LinkState.connected;
   bool get isDemo => _demo;
 
+  /// 是否正在扫描（与连接状态相互独立：已连接时也可同时扫描附近设备）
+  bool _scanning = false;
+  bool get scanning => _scanning;
+
   /// 通知特征订阅情况（诊断用）
   List<String> subscribedChars = const <String>[];
   String _subscribedNote = '';
@@ -192,8 +196,11 @@ class LinkController {
   /* ------------------------------ 扫描 ------------------------------ */
 
   Future<bool> startScan({int seconds = 15}) async {
-    if (_state == LinkState.connected || _state == LinkState.handshaking) {
-      _error('请先断开当前连接', module: '扫描');
+    // 已连接时也允许扫描附近设备：不改 LinkState（保持 connected），
+    // 扫描状态单独记在 _scanning，心跳与指令下发照常进行。
+    if (_state == LinkState.connecting ||
+        _state == LinkState.handshaking ||
+        _state == LinkState.disconnecting) {
       return false;
     }
     if (!platform.supported) {
@@ -212,28 +219,63 @@ class LinkController {
         return false;
       }
     }
-    _setState(LinkState.scanning);
+    _scanning = true;
+    if (_state == LinkState.idle) {
+      _setState(LinkState.scanning);
+    } else {
+      _notify();
+    }
     log(LogLevel.info, '扫描', '开始扫描 BLE 设备（${seconds}s）', source: LogSource.ble);
     _scanTimer?.cancel();
     _scanTimer = Timer(Duration(seconds: seconds + 1), () {
+      _scanning = false;
       if (_state == LinkState.scanning) {
         _setState(LinkState.idle);
+      } else {
+        _notify();
       }
     });
-    await platform.startScan(seconds);
+    try {
+      await platform.startScan(seconds);
+    } catch (_) {
+      _scanTimer?.cancel();
+      _scanTimer = null;
+      _scanning = false;
+      if (_state == LinkState.scanning) {
+        _setState(LinkState.idle);
+      } else {
+        _notify();
+      }
+      rethrow;
+    }
     return true;
   }
 
   Future<void> stopScan() async {
     _scanTimer?.cancel();
+    _scanTimer = null;
     await platform.stopScan();
-    if (_state == LinkState.scanning) _setState(LinkState.idle);
+    _scanning = false;
+    if (_state == LinkState.scanning) {
+      _setState(LinkState.idle);
+    } else {
+      _notify();
+    }
   }
 
   /* ------------------------------ 连接 ------------------------------ */
 
   Future<void> connect(DeviceItem dev) async {
     if (_state == LinkState.connected || _state == LinkState.connecting) return;
+    // 连接前结束仍在进行的扫描（已连接时的后台扫描不会走到这里）
+    if (_scanning || _state == LinkState.scanning) {
+      _scanTimer?.cancel();
+      _scanTimer = null;
+      _scanning = false;
+      try {
+        await platform.stopScan();
+      } catch (_) {}
+    }
     _device = dev;
     _rssi = dev.rssi;
     _version = '';
@@ -284,9 +326,17 @@ class LinkController {
 
   Future<void> disconnect({bool silent = false}) async {
     if (_state == LinkState.idle) return;
+    final wasScanning = _scanning || _state == LinkState.scanning;
+    _scanning = false;
     _setState(LinkState.disconnecting);
     _stopHeartbeat();
     _scanTimer?.cancel();
+    _scanTimer = null;
+    if (wasScanning) {
+      try {
+        await platform.stopScan();
+      } catch (_) {}
+    }
     _simTimer?.cancel();
     _simTimer = null;
     _sim = null;
@@ -321,8 +371,14 @@ class LinkController {
         }
         break;
       case BleEventType.scanStopped:
+        final wasScanning = _scanning || _state == LinkState.scanning;
+        _scanning = false;
         if (_state == LinkState.scanning) {
           _setState(LinkState.idle);
+        } else if (wasScanning) {
+          _notify();
+        }
+        if (wasScanning) {
           log(LogLevel.info, '扫描', '扫描结束', source: LogSource.ble);
         }
         if (e.reason != null && e.reason!.startsWith('NO_PERMISSION')) {
@@ -331,7 +387,12 @@ class LinkController {
         break;
       case BleEventType.bluetoothOff:
         _error('蓝牙已关闭', module: '连接');
-        if (_state == LinkState.scanning) _setState(LinkState.idle);
+        _scanning = false;
+        if (_state == LinkState.scanning) {
+          _setState(LinkState.idle);
+        } else {
+          _notify();
+        }
         break;
       case BleEventType.connected:
         _mtu = e.mtu ?? 23;
@@ -381,6 +442,12 @@ class LinkController {
         } else {
           _subscribedNote = '订阅失败：${e.reason ?? e.char ?? ''}';
           log(LogLevel.warn, '连接', _subscribedNote, source: LogSource.ble);
+        }
+        break;
+      case BleEventType.rssi:
+        if (e.rssi != null) {
+          _rssi = e.rssi!;
+          _notify();
         }
         break;
     }
@@ -605,11 +672,12 @@ class LinkController {
   Future<bool> control(int action) =>
       send(BikeBuilders.control(nextSeq(), action));
 
-  /// 0x05 车辆设置（单参数下发，无 SEQ，协议无应答）
+  /// 0x05 车辆设置（单参数下发：SEQ + P 码 + 参数值，协议 V1.5 3.2.1.5）
   Future<bool> setParam(int index, int value) =>
-      send(BikeBuilders.paramSet(index, value, config: config));
+      send(BikeBuilders.paramSet(nextSeq(), index, value, config: config));
 
-  /// 请求故障码（无 SEQ）：发一帧，等待若干上行 0x05，直到静默或超时
+  /// 请求故障码（SEQ + 类别，协议 V1.5 3.2.1.4）：发一帧，等待若干上行 0x05，
+  /// 直到静默或超时
   ///
   /// 返回本次收到的故障条目；超时无任何应答时抛异常，由业务层提示「未读取到故障码」。
   Future<List<FaultRaw>> requestFaults({
@@ -639,6 +707,7 @@ class LinkController {
 
     try {
       final ok = await send(BikeBuilders.faultRequest(
+        nextSeq(),
         config.faultRequestAllCat,
         config: config,
       ));
@@ -653,24 +722,25 @@ class LinkController {
   }
 
   /// 清除故障码（按 ProtocolConfig 约定下发，二次确认由界面负责）
-  Future<bool> clearFaults() => send(BikeBuilders.faultClear(config: config));
+  Future<bool> clearFaults() =>
+      send(BikeBuilders.faultClear(nextSeq(), config: config));
 
-  /// 0x06 请求命令（无 SEQ）：单发，终端按 Data0 回对应数据
+  /// 0x06 请求命令（SEQ + 请求内容 + 开始/关闭，协议 V1.5 3.2.1.6）：单发
   Future<bool> requestInfo(int target) =>
-      send(BikeBuilders.requestInfo(target, config: config));
+      send(BikeBuilders.requestInfo(nextSeq(), target, config: config));
 
-  /// 同步终端车辆设置：下发 0x06 请求命令（Data0 = 2 车辆设置信息），
-  /// 收集终端回传的上行 0x06 设置帧
+  /// 同步终端车辆设置：下发 0x06 请求命令（Data1 = 2 车辆设置信息），
+  /// 收集终端回传的上行 0x06 整包设置帧
   ///
-  /// 协议 3.1.1.6 是「一帧一项」，所以结束条件只能按静默窗口判断：
-  /// 收到首帧后 [idle] 内没有新帧即视为回传结束；[total] 是整体兜底，
+  /// 协议 V1.5 3.1.1.6 改为整包 19 字段单帧上报，正常收到一帧即结束；
+  /// [idle] 静默窗口作为终端可能分多帧发送时的兼容，[total] 是整体兜底，
   /// 避免终端一帧不回时界面永远停在「同步中」。
-  /// 返回 参数编号 → 参数值；空表表示终端未应答（或固件未实现该命令）。
-  Future<Map<int, int>> syncSettings({
+  /// 返回 参数编号 → 界面值；空表表示终端未应答（或固件未实现该命令）。
+  Future<Map<int, num>> syncSettings({
     Duration idle = const Duration(milliseconds: 600),
     Duration total = const Duration(seconds: 3),
   }) async {
-    final collected = <int, int>{};
+    final collected = <int, num>{};
     final done = Completer<void>();
     const period = Duration(milliseconds: 150);
     // 静默计数按「心跳格数」算而不是 DateTime.now()：
@@ -680,11 +750,9 @@ class LinkController {
 
     final sub = uplink.listen((f) {
       if (f.toMcu || f.cmd != BikeCmd.upSettings) return;
-      final items = BikeParsers.settings(f);
-      if (items == null) return;
-      for (final it in items) {
-        collected[it.index] = it.value;
-      }
+      final r = BikeParsers.vehicleSettings(f);
+      if (r == null) return;
+      collected.addAll(r.toParamValues());
       silent = 0;
     });
 
@@ -699,7 +767,8 @@ class LinkController {
 
     try {
       final ok = await send(
-        BikeBuilders.requestInfo(RequestTarget.settings, config: config),
+        BikeBuilders.requestInfo(nextSeq(), RequestTarget.settings,
+            config: config),
       );
       if (!ok) throw const BikeProtoException('车辆设置同步请求下发失败');
       await done.future;

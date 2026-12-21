@@ -1,4 +1,4 @@
-/// 《仪表APP调试工具 BLE 通讯协议 V1.4》帧编解码
+/// 《仪表APP调试工具 BLE 通讯协议 V1.5》帧编解码
 ///
 /// 帧结构（文档 2.2 帧传输格式）：
 ///   APP → MCU :  A5 5A | LEN | 0xEA | CMD | SEQ + DATA… | CHK
@@ -9,9 +9,9 @@
 /// * 无帧尾，TYPE 固定 0xEA
 /// * DATA[0] 恒为 SEQ：0x00~0xFF 循环，应答须与请求一致
 ///
-/// 注意：协议里 0x04 请求故障码 / 0x05 车辆设置（双向）/ 0x06 请求命令与
-/// 车辆设置信息都没有 SEQ 字段，这几类帧的 DATA[0] 直接是业务数据，
-/// 解析时需要区别对待，见 [BikeParsers]。
+/// V1.5 起所有上行/下行帧的数据域首字节均为 SEQ（含 0x04/0x05/0x06、
+/// 车辆设置整包与故障码上报），上行帧由 [BikeDecoder] 统一按带 SEQ 构造。
+/// [BikeFrame.hasSeq] 仅保留给手动构造特殊帧或演示数据使用。
 library;
 
 import 'dart:convert';
@@ -31,13 +31,13 @@ class BikeFrame {
   final bool toMcu;
   final int cmd;
 
-  /// 完整数据域，通常 [0] 为 SEQ（无 SEQ 的命令除外）
+  /// 完整数据域，[0] 为 SEQ（协议 V1.5 所有帧均带 SEQ）
   final List<int> data;
 
   /// 数据域是否以 SEQ 开头
   ///
-  /// 协议 V1.4 中「0x04 请求故障码」「0x05 车辆设置（双向）」「0x06 请求命令 /
-  /// 车辆设置信息」都不带 SEQ，首字节即业务数据；其余命令首字节恒为 SEQ。
+  /// 协议 V1.5 所有帧均以 SEQ 开头，因此默认且恒为 true；仅手动构造
+  /// 无 SEQ 的演示/测试帧时传 false，此时 [seq] 为 0、[body] 即完整数据域。
   final bool hasSeq;
 
   const BikeFrame(this.toMcu, this.cmd, this.data, {this.hasSeq = true});

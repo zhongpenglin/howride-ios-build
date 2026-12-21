@@ -18,20 +18,177 @@ class FaultRaw {
       'cat=0x${category.toRadixString(16)} code=0x${code.toRadixString(16)}';
 }
 
-/// 车辆设置单条（P 码 + 参数值，协议 3.1.1.6）
-class ParamReport {
-  /// 参数编号（P01 → 1）
-  final int index;
+/// 车辆设置整包上报（协议 V1.5 3.1.1.6，上行 CMD 0x06）
+///
+/// 数据域 Data0=SEQ（已由 [BikeFrame.body] 去掉），Data1..Data19 共 19 个字段。
+/// 字段与 P 码的语义不完全一一对应，换算口径见 [toParamValues]。
+class VehicleSettingsReport {
+  /// Data1 电压类型：0:36V / 1:48V / 2:52V
+  final int voltageType;
 
-  /// 终端回传的参数值（单字节）
-  final int value;
+  /// Data2 欠压差值（所选电压 − 欠压值）
+  final int underVoltDiff;
 
-  const ParamReport(this.index, this.value);
+  /// Data3 磁盘类型：0:5磁 / 1:6磁 / 2:8磁 / 3:12磁
+  final int diskType;
 
-  String get code => 'P${index.toString().padLeft(2, '0')}';
+  /// Data4 轮径：5-50，精度 0.5（界面显示 = 该值 / 2）
+  final int wheelRaw;
 
-  @override
-  String toString() => '$code=$value';
+  /// Data5 磁钢数量（电机极对数的两倍）
+  final int magnetCount;
+
+  /// Data6 助力灵敏度：1-24
+  final int assistSensitivity;
+
+  /// Data7 通讯协议：0 锂电 2 号 / 1 5S
+  final int commProtocol;
+
+  /// Data8 启动模式：0 零启动 / 1 非零启动
+  final int startMode;
+
+  /// Data9 里程清零：0 关机不清零 / 1 关机清零
+  final int odoClear;
+
+  /// Data10 无操作自动休眠：0 OFF / 1-30 分钟
+  final int sleepMinutes;
+
+  /// Data11 亮度设置：0 AUTO / 1-3 数值（实机回传与写入的 P02 数值直通）
+  final int brightness;
+
+  /// Data12 标志位：BIT0 单位（0 KM/KM/H，1 MILE/MPH）、
+  /// BIT1 定速巡航（0 ON，1 OFF）、BIT2 哨兵模式（1 ON，0 OFF）
+  final int flags;
+
+  /// Data13 限速值：1-100 KM/H
+  final int speedLimit;
+
+  /// Data14 驱动方式：0 纯助力 / 1 纯电驱动 / 2 助力+电驱动
+  final int driveMode;
+
+  /// Data15 助力档位模式：0:3 档 / 1:5 档
+  final int gearMode;
+
+  /// Data16 当前档位
+  final int currentGear;
+
+  /// Data17 氛围灯模式：0 关闭 / 1-9
+  final int ambientMode;
+
+  /// Data18 限流值：10-20 A
+  final int currentLimit;
+
+  /// Data19 预留
+  final int reserved;
+
+  const VehicleSettingsReport({
+    required this.voltageType,
+    required this.underVoltDiff,
+    required this.diskType,
+    required this.wheelRaw,
+    required this.magnetCount,
+    required this.assistSensitivity,
+    required this.commProtocol,
+    required this.startMode,
+    required this.odoClear,
+    required this.sleepMinutes,
+    required this.brightness,
+    required this.flags,
+    required this.speedLimit,
+    required this.driveMode,
+    required this.gearMode,
+    required this.currentGear,
+    required this.ambientMode,
+    required this.currentLimit,
+    required this.reserved,
+  });
+
+  /// 电压类型编码 → 电压值（V）
+  static const Map<int, int> voltageOptions = <int, int>{0: 36, 1: 48, 2: 52};
+
+  /// 磁盘类型编码 → 磁钢数
+  static const Map<int, int> diskOptions = <int, int>{0: 5, 1: 6, 2: 8, 3: 12};
+
+  /// 助力档位模式编码 → 档位数
+  static const Map<int, int> gearOptions = <int, int>{0: 3, 1: 5};
+
+  int get voltageValue => voltageOptions[voltageType] ?? 48;
+
+  /// 欠压值（V）= 所选电压 − Data2 欠压差值
+  int get underVoltValue => voltageValue - underVoltDiff;
+
+  /// 轮径（inch，界面显示值）
+  double get wheelInch => wheelRaw / 2.0;
+
+  bool get unitMile => (flags & 0x01) != 0;
+
+  bool get cruiseOn => (flags & 0x02) == 0;
+
+  bool get sentinelOn => (flags & 0x04) != 0;
+
+  /// 换算为界面参数值（P 码编号 → 数值），供车辆设置页回填
+  ///
+  /// * P02 背光亮度：Data11 直通为 P02 档位（实机写入 P02=2 回传 Data11=2，
+  ///   若再 +1 会导致界面点 2 后被回填成 3）；Data11=0（AUTO）按 1 兜底；
+  /// * P04 轮径：Data4 精度 0.5，界面值 = Data4 / 2；
+  /// * P08 定速巡航：Data12 BIT1 0=ON/1=OFF，取反后对应 P08 1=开启/0=关闭；
+  /// * P21 电压类型：Data1 的 0/1/2 映射 36/48/52V；
+  /// * P22 欠压值：所选电压 − Data2；
+  /// * P23 磁盘类型：Data3 的 0/1/2/3 映射 5/6/8/12 磁；
+  /// * P06 油门类型没有对应读取字段，不同步（保留界面原值）。
+  Map<int, num> toParamValues() {
+    final volt = voltageValue;
+    return <int, num>{
+      1: flags & 0x01, // P01 单位（Data12 BIT0）
+      2: brightness < 1 ? 1 : (brightness > 4 ? 4 : brightness), // P02 亮度
+      3: sleepMinutes, // P03 休眠时间
+      4: wheelRaw / 2.0, // P04 轮径
+      5: speedLimit, // P05 限速
+      7: currentLimit, // P07 限流值
+      8: (flags & 0x02) != 0 ? 0 : 1, // P08 定速巡航
+      9: driveMode, // P09 运行模式
+      10: gearOptions[gearMode] ?? 5, // P10 档位数量
+      21: volt, // P21 电压类型
+      22: volt - underVoltDiff, // P22 欠压值
+      23: diskOptions[diskType] ?? 8, // P23 磁盘类型
+      24: assistSensitivity, // P24 助力灵敏度
+      25: magnetCount, // P25 磁钢数量
+      27: commProtocol, // P27 通讯协议
+      28: startMode, // P28 启动模式
+      29: odoClear, // P29 里程清零（Data9）
+    };
+  }
+
+  /// 供「工厂模式」帧详情展示
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'voltageType': voltageType,
+        'voltage': voltageValue,
+        'underVoltDiff': underVoltDiff,
+        'underVolt': underVoltValue,
+        'diskType': diskType,
+        'diskMagnets': diskOptions[diskType] ?? diskType,
+        'wheelRaw': wheelRaw,
+        'wheelInch': wheelInch,
+        'magnetCount': magnetCount,
+        'assistSensitivity': assistSensitivity,
+        'commProtocol': commProtocol,
+        'startMode': startMode,
+        'odoClear': odoClear,
+        'sleepMinutes': sleepMinutes,
+        'brightness': brightness,
+        'flags': flags,
+        'unitMile': unitMile,
+        'cruiseOn': cruiseOn,
+        'sentinelOn': sentinelOn,
+        'speedLimit': speedLimit,
+        'driveMode': driveMode,
+        'gearMode': gearMode,
+        'gearCount': gearOptions[gearMode] ?? 5,
+        'currentGear': currentGear,
+        'ambientMode': ambientMode,
+        'currentLimit': currentLimit,
+        'reserved': reserved,
+      };
 }
 
 class BikeParsers {
@@ -155,25 +312,30 @@ class BikeParsers {
     };
   }
 
-  /// 0x04 MAC 地址上报
+  /// 0x04 仪表绑定信息（协议 V1.5 3.1.1.4）
   ///
-  /// 文档写 Data1(最高位)…Data7(最低位) 共 7 字节，比标准 MAC 多一个字节，
-  /// 这里取最低 6 字节作为 MAC，原始字节一并返回，便于诊断。
+  /// Data1 = 绑定标志（0x55 已绑定，其他未绑定），Data2…Data7 = 蓝牙 MAC
+  /// （高字节在前）。[BikeFrame.body] 已去掉 SEQ；为兼容不带绑定标志的
+  /// 旧格式，body 只有 6 字节时直接取 6 字节作 MAC 并标记未绑定。
   static Map<String, dynamic>? mac(BikeFrame f) {
     final b = f.body;
     if (b.length < 6) return null;
-    final m = b.length > 6 ? b.sublist(b.length - 6) : b;
+    final hasFlag = b.length >= 7;
+    final m = b.sublist(b.length - 6);
     return <String, dynamic>{
       'bytes': b,
+      'bound': hasFlag && b[0] == 0x55,
+      'flag': hasFlag ? b[0] : 0,
       'mac': m.map((e) => BikeProto.hex2(e)).join(':'),
     };
   }
 
-  /// 0x05 故障码上报（无 SEQ：Data0 = 类别，Data1 = 代码）
+  /// 0x05 故障码上报（协议 V1.5 3.1.1.5：SEQ + 类别 + 故障代码）
   ///
-  /// 个别固件会在一帧里连报多条（类别/代码成对出现），长度 >= 4 且为偶数时按对解析。
+  /// [BikeFrame.body] 已去掉 SEQ，正常为 2 字节（类别/代码）；个别固件会在
+  /// 一帧里连报多条（类别/代码成对出现），长度 >= 4 且为偶数时按对解析。
   static List<FaultRaw>? faultReport(BikeFrame f) {
-    final d = f.data;
+    final d = f.body;
     if (d.length < 2) return null;
     if (d.length >= 4 && d.length.isEven) {
       final out = <FaultRaw>[];
@@ -185,22 +347,33 @@ class BikeParsers {
     return <FaultRaw>[FaultRaw(d[0], d[1])];
   }
 
-  /// 0x06 车辆设置信息（读取，无 SEQ：Data0 = P 码，Data1 = 参数值）
+  /// 0x06 车辆设置整包（协议 V1.5 3.1.1.6：SEQ + Data1..Data19）
   ///
-  /// 协议 3.1.1.6 的 Length 固定 5、数据域只有两个字节，因此终端是
-  /// **一帧一项**地回设置。为兼容把多项塞进一帧的固件，长度 >= 4 且为偶数时
-  /// 按「P 码 / 值」成对解析。
-  static List<ParamReport>? settings(BikeFrame f) {
-    final d = f.data;
-    if (d.length < 2) return null;
-    if (d.length >= 4 && d.length.isEven) {
-      final out = <ParamReport>[];
-      for (var i = 0; i + 1 < d.length; i += 2) {
-        out.add(ParamReport(d[i], d[i + 1]));
-      }
-      return out;
-    }
-    return <ParamReport>[ParamReport(d[0], d[1])];
+  /// 解析失败（数据不足 19 字节）返回 null，不构造伪设置。
+  static VehicleSettingsReport? vehicleSettings(BikeFrame f) {
+    final b = f.body;
+    if (b.length < 19) return null;
+    return VehicleSettingsReport(
+      voltageType: b[0],
+      underVoltDiff: b[1],
+      diskType: b[2],
+      wheelRaw: b[3],
+      magnetCount: b[4],
+      assistSensitivity: b[5],
+      commProtocol: b[6],
+      startMode: b[7],
+      odoClear: b[8],
+      sleepMinutes: b[9],
+      brightness: b[10],
+      flags: b[11],
+      speedLimit: b[12],
+      driveMode: b[13],
+      gearMode: b[14],
+      currentGear: b[15],
+      ambientMode: b[16],
+      currentLimit: b[17],
+      reserved: b[18],
+    );
   }
 
   /// 0x07 车辆基础信息上报（协议 V1.5 3.1.1.7）
@@ -274,10 +447,9 @@ class BikeParsers {
       case BikeCmd.upMac:
         return mac(f);
       case BikeCmd.upFault:
+        return <String, dynamic>{'raw': BikeProto.hex(f.body)};
       case BikeCmd.upSettings:
-        // 两者都无 SEQ、首字节即业务数据，由各自的专用方法处理，
-        // 这里只报「已识别」，避免通用解析把 P 码当成 SEQ
-        return <String, dynamic>{'raw': BikeProto.hex(f.data)};
+        return vehicleSettings(f)?.toJson();
       case BikeCmd.upBasic:
         return basicInfo(f);
       case BikeCmd.upOtaAllow:
@@ -302,12 +474,10 @@ class BikeParsers {
               '0x${BikeProto.hex2(items.first.code)}）'}';
     }
     if (f.cmd == BikeCmd.upSettings) {
-      final items = settings(f);
-      if (items == null) return '$name · 数据不足';
-      if (items.isEmpty) return '$name · 空';
-      return items.length == 1
-          ? '$name · ${items.first.code}=${items.first.value}'
-          : '$name · ${items.length} 项';
+      final r = vehicleSettings(f);
+      if (r == null) return '$name · 数据不足（需 19 字节）';
+      return '$name · ${r.voltageValue}V · 欠压${r.underVoltValue}V · '
+          '轮径${r.wheelInch.toStringAsFixed(1)} · 限速${r.speedLimit}';
     }
     final m = parse(f);
     if (m == null) {
@@ -324,7 +494,7 @@ class BikeParsers {
         final t = (m['text'] as String).replaceAll('\n', ' ').trim();
         return '$name · ${t.length > 40 ? '${t.substring(0, 40)}…' : t}';
       case BikeCmd.upMac:
-        return '$name · ${m['mac']}';
+        return '$name · ${m['bound'] == true ? '已绑定' : '未绑定'} ${m['mac']}';
       case BikeCmd.upBasic:
         final speed = (m['speed'] as num).toStringAsFixed(0);
         return '$name · 电量${m['soc']}% ${m['volt']}V ${speed}km/h';

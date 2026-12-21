@@ -47,6 +47,10 @@ class BleChannelPlatform implements BlePlatform {
         _ctl.add(
             BleEvent(BleEventType.scanStopped, reason: m['reason'] as String?));
         break;
+      case 'rssi':
+        _ctl.add(BleEvent(BleEventType.rssi,
+            rssi: (m['rssi'] as num?)?.toInt()));
+        break;
       case 'bluetoothOff':
         _ctl.add(const BleEvent(BleEventType.bluetoothOff));
         break;
@@ -127,6 +131,25 @@ class BleChannelPlatform implements BlePlatform {
   @override
   Future<void> stopScan() async {
     await _ch.invokeMethod('stopScan');
+  }
+
+  @override
+  Future<List<BondedDevice>> bondedDevices() async {
+    final raw = await _ch.invokeListMethod<dynamic>('bondedDevices');
+    if (raw == null) return const <BondedDevice>[];
+    final out = <BondedDevice>[];
+    for (final e in raw) {
+      if (e is! Map) continue;
+      final m = Map<String, dynamic>.from(e);
+      final mac = '${m['mac'] ?? ''}';
+      if (mac.isEmpty) continue;
+      out.add(BondedDevice(
+        mac: mac,
+        name: '${m['name'] ?? ''}',
+        type: (m['type'] as num?)?.toInt() ?? 0,
+      ));
+    }
+    return out;
   }
 
   @override

@@ -44,7 +44,7 @@ class OtaPackage {
   final String crc;
   final String md5;
 
-  /// 从文件名解析出的版本号（如 KM5S_Display_V3.0.3.bin → V3.0.3）
+  /// 从文件名解析出的版本号（如 KM5S_Display_V3.0.3.fot → V3.0.3）
   final String? version;
 
   const OtaPackage({
@@ -66,8 +66,9 @@ class OtaPackage {
 
   static const int minBytes = 64;
 
-  /// 厂家确认的固定升级包文件名：设备广播名不含型号时，升级包名必须一字不差
-  static const String fixedPackageName = 'AB202X.fot';
+  /// 厂家确认的升级包文件名前缀：设备广播名不含型号时，文件名前 6 个字符
+  /// 须为 `AB202X`（如 `AB202X.fot`、`AB202X_35L2_v1.02.fot`），不区分大小写
+  static const String fixedPackagePrefix = 'AB202X';
 
   /// 解析文件并计算校验值（CRC/MD5 计算在 isolate 之外同步执行，
   /// 512 KB 量级耗时 < 20 ms，不需要拆分）
@@ -121,20 +122,21 @@ class OtaPackage {
         ? name.substring(name.lastIndexOf('.') + 1).toLowerCase()
         : '';
     final isFot = ext == 'fot';
-    final extOk = ext == 'bin' || ext == 'hex' || isFot;
+    // 仅接受 .fot 固件包，.bin / .hex 一律按包格式失败处理
+    final extOk = isFot;
     final sizeOk = size >= minBytes && size <= maxBytes;
     final fotOk = !isFot || _validFot(bytes);
 
     // 协议类型：固件按 128 字节分块下发，文件内容不能是文本
     final looksBinary = !_looksLikeText(bytes);
-    final typeOk = looksBinary || ext == 'hex';
+    final typeOk = looksBinary;
 
     final String formatDetail;
     final CheckState formatState;
     if (!extOk) {
       formatState = CheckState.fail;
       formatDetail =
-          '仅支持 .bin / .hex / .fot，当前为 ${ext.isEmpty ? '无扩展名' : ext}';
+          '仅支持 .fot，当前为 ${ext.isEmpty ? '无扩展名' : ext}';
     } else if (!sizeOk) {
       formatState = CheckState.fail;
       formatDetail = '大小需在 64 B ~ 512 KB 之间';
@@ -154,11 +156,14 @@ class OtaPackage {
       modelDetail =
           modelPass ? '与 $deviceModel 匹配' : '与当前设备 $deviceModel 不匹配';
     } else {
-      // 广播名不含型号（如 IOT_4142CF5981FD）：按固定升级包名判断
-      modelPass = name.toLowerCase() == fixedPackageName.toLowerCase();
+      // 广播名不含型号（如 IOT_4142CF5981FD）：按升级包名前缀判断，
+      // 文件名前 6 个字符为 AB202X 即可（如 AB202X_35L2_v1.02.fot）
+      modelPass = name.length >= fixedPackagePrefix.length &&
+          name.substring(0, fixedPackagePrefix.length).toUpperCase() ==
+              fixedPackagePrefix;
       modelDetail = modelPass
-          ? '与固定升级包 $fixedPackageName 一致'
-          : '升级包名需为 $fixedPackageName';
+          ? '文件名前 ${fixedPackagePrefix.length} 位为 $fixedPackagePrefix，符合要求'
+          : '升级包文件名前 ${fixedPackagePrefix.length} 位需为 $fixedPackagePrefix';
     }
 
     final cmp = _compareVersion(version, currentVersion);

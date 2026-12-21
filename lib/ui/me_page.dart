@@ -181,11 +181,15 @@ class _MePageState extends State<MePage> {
                     onPressed: () async {
                       final p = await c.exportLogs();
                       if (!context.mounted) return;
+                      final q = c.mcuDebugExportPath;
                       showToast(
                         context,
                         p == null
                             ? t('导出失败，请检查存储权限')
-                            : t('日志已导出：{p}', <String, String>{'p': p}),
+                            : (q == null
+                                ? t('日志已导出：{p}', <String, String>{'p': p})
+                                : '${t('日志已导出：{p}', <String, String>{'p': p})}\n'
+                                    '${t('mcudebug.ini 已导出：{p}', <String, String>{'p': q})}'),
                         error: p == null,
                       );
                     },
@@ -371,8 +375,8 @@ class _MePageState extends State<MePage> {
                 mono: true),
             const SizedBox(height: 6),
             Text(
-              t('协议 V1.4 已把「请求故障码」与「车辆设置」分别定为 CMD 0x04 / '
-                  '0x05，两者不再撞码；终端另有约定时可在 '
+              t('协议 V1.5 已把所有帧的数据域首字节统一为 SEQ（0x04/0x05/0x06 '
+                  '下行帧均携带 SEQ，上行 0x06 为车辆设置整包 19 字段）；终端另有约定时可在 '
                   'core/protocol/commands.dart 的 ProtocolConfig 中调整。'),
               style: AppText.meta,
             ),

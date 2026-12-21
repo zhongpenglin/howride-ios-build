@@ -112,7 +112,7 @@ class OtaPage extends StatelessWidget {
             Text(T('未选择升级包'),
                 style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600)),
             const SizedBox(height: 6),
-            Text(T('支持 .bin / .hex / .fot，单包不超过 512 KB'), style: AppText.meta),
+            Text(T('仅支持 .fot，单包不超过 512 KB'), style: AppText.meta),
             const SizedBox(height: 12),
             OutlinedButton(
               onPressed: () => _pick(context, c),

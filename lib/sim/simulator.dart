@@ -107,10 +107,10 @@ class SimulatedPeripheral {
     }
   }
 
-  /// 0x06 请求命令：按 Data0 决定回哪类数据（演示模式同样走真实协议）
+  /// 0x06 请求命令（V1.5）：Data1 决定回哪类数据（SEQ 已由 body 去掉）
   void _handleRequest(BikeFrame f) {
-    final target = f.data.isEmpty ? 0 : f.data[0];
-    final start = f.data.length > 1 ? f.data[1] : 1;
+    final target = f.body.isEmpty ? 0 : f.body[0];
+    final start = f.body.length > 1 ? f.body[1] : 1;
     if (start == 0) {
       _log('停止上报 ${RequestTarget.nameOf(target)}');
       return;
@@ -130,17 +130,62 @@ class SimulatedPeripheral {
     }
   }
 
-  /// 3.1.1.6 车辆设置信息：一帧一项（P 码 + 参数值）
+  /// 3.1.1.6 车辆设置信息（V1.5）：SEQ + Data1..Data19 整包一帧
   ///
-  /// 演示模式把「写入过的参数」回传给 APP，因此进页面 → 改值 → 保存 → 再进来，
-  /// 能看到刚写下去的值，与实机行为一致。
+  /// 演示模式把「写入过的参数」换算回协议字段，因此进页面 → 改值 → 保存 →
+  /// 再进来，能看到刚写下去的值，与实机行为一致。
   void _reportSettings() {
-    for (final def in ParamCatalog.all) {
-      final v = params[def.index] ?? def.defaultValue.round();
-      _send(BikeFrame(false, BikeCmd.upSettings, <int>[def.index, v],
-          hasSeq: false));
-    }
-    _log('按请求上报 ${ParamCatalog.all.length} 项车辆设置');
+    const voltageOptions = <int, int>{0: 36, 1: 48, 2: 52};
+    final p01 = _wireOf(1);
+    final p02 = _wireOf(2);
+    final p03 = _wireOf(3);
+    final p04 = _wireOf(4);
+    final p05 = _wireOf(5);
+    final p07 = _wireOf(7);
+    final p08 = _wireOf(8);
+    final p09 = _wireOf(9);
+    final p10 = _wireOf(10);
+    final p21 = _wireOf(21);
+    final p22 = _wireOf(22);
+    final p23 = _wireOf(23);
+    final p24 = _wireOf(24);
+    final p25 = _wireOf(25);
+    final p27 = _wireOf(27);
+    final p28 = _wireOf(28);
+    final p29 = _wireOf(29);
+    final volt = voltageOptions[p21] ?? 48;
+    final flags = (p01 & 0x01) | ((p08 == 1 ? 0 : 1) << 1);
+    final fields = <int>[
+      p21, // Data1 电压类型
+      (volt - p22).clamp(0, 0xFF), // Data2 欠压差值
+      p23, // Data3 磁盘类型
+      (p04 * 2).clamp(0, 0xFF), // Data4 轮径（精度 0.5）
+      p25, // Data5 磁钢数量
+      p24, // Data6 助力灵敏度
+      p27, // Data7 通讯协议
+      p28, // Data8 启动模式
+      p29, // Data9 里程清零
+      p03, // Data10 自动休眠
+      p02.clamp(0, 0xFF), // Data11 亮度（与 P02 直通，与实机回传一致）
+      flags, // Data12 标志位
+      p05, // Data13 限速
+      p09, // Data14 驱动方式
+      p10, // Data15 档位模式
+      0, // Data16 当前档位
+      0, // Data17 氛围灯模式
+      p07, // Data18 限流值
+      0, // Data19 预留
+    ];
+    _send(BikeFrame(false, BikeCmd.upSettings, <int>[_next(), ...fields]));
+    _log('按请求上报车辆设置整包（19 字段）');
+  }
+
+  /// 参数的实际下发值（已写入值优先，否则取默认值的协议编码）
+  int _wireOf(int index) {
+    final v = params[index];
+    if (v != null) return v;
+    final def = ParamCatalog.byIndex(index);
+    return def == null ? 0 : def.encode(def.defaultValue);
   }
 
   int _next() {
@@ -166,15 +211,15 @@ class SimulatedPeripheral {
   }
 
   void _handleParams(BikeFrame f) {
-    if (f.data.length < 2) return;
-    final code = f.data[0];
-    final value = f.data[1];
+    if (f.body.length < 2) return;
+    final code = f.body[0];
+    final value = f.body[1];
     params[code] = value;
     _log('参数 P${code.toString().padLeft(2, '0')} 写入 $value');
   }
 
   void _handleFaultRequest(BikeFrame f) {
-    final cat = f.data.isEmpty ? FaultCategory.all : f.data[0];
+    final cat = f.body.isEmpty ? FaultCategory.all : f.body[0];
     if (cat == 0x00) {
       // 清除指令（ProtocolConfig 约定）
       _log('故障码已清除');
@@ -188,8 +233,7 @@ class SimulatedPeripheral {
       <int>[0x07, 0x01], // 总线 · 通讯超时 → E09
     ];
     for (final a in active) {
-      _send(
-          BikeFrame(false, BikeCmd.upFault, <int>[a[0], a[1]], hasSeq: false));
+      _send(BikeFrame(false, BikeCmd.upFault, <int>[_next(), a[0], a[1]]));
     }
     _log('上报 ${active.length} 条故障码');
   }
@@ -359,7 +403,8 @@ class SimulatedPeripheral {
 
   void _log(String text) {
     final bytes = text.codeUnits;
-    final take = bytes.length > 150 ? bytes.sublist(0, 150) : bytes;
+    // 协议 V1.5 3.1.1.3：日志字符信息长度上限 140
+    final take = bytes.length > 140 ? bytes.sublist(0, 140) : bytes;
     _send(
         BikeFrame(false, BikeCmd.upLog, <int>[_next(), take.length, ...take]));
   }

@@ -102,13 +102,22 @@ class AppController extends ChangeNotifier {
   void _onLinkChanged() {
     // 链路层结束扫描（超时/停止/蓝牙关闭）时，把扫描阶段一并收尾，
     // 否则 UI 会停在「扫描中」的进度条上。
-    if (_scanPhase == ScanPhase.scanning && link.state != LinkState.scanning) {
+    // 已连接时扫描不改 LinkState，所以必须看 link.scanning 而不是 link.state。
+    if (_scanPhase == ScanPhase.scanning &&
+        !link.scanning &&
+        link.state != LinkState.scanning) {
       _finishScan();
     }
     notifyListeners();
   }
 
-  static const String appVersion = 'V2.1.7';
+  static const String appVersion = 'V1.0.6';
+
+  /// 终端日志（0x03）逐行落盘的文件名，导出日志时一并导出
+  static const String mcuDebugFile = 'mcudebug.ini';
+
+  /// mcudebug.ini 行数上限：超过后丢弃最前面的行，只保留最近 800 条
+  static const int mcuDebugLimit = 800;
 
   final BlePlatform platform;
   late final LinkController link;
@@ -121,6 +130,104 @@ class AppController extends ChangeNotifier {
 
   final List<DeviceItem> _history = <DeviceItem>[];
   List<DeviceItem> get history => List<DeviceItem>.unmodifiable(_history);
+
+  /// 系统蓝牙设置里已配对的设备（不含扫描结果，单独展示）
+  final List<DeviceItem> _bonded = <DeviceItem>[];
+  List<DeviceItem> get bondedDevices => List<DeviceItem>.unmodifiable(_bonded);
+
+  /// 系统已配对设备类型（MAC → BondedDevice.type）
+  final Map<String, int> _bondedTypes = <String, int>{};
+
+  /// 是否纯经典蓝牙（耳机/音箱等，无法建立 BLE GATT 连接，界面置灰不可点）
+  bool isClassicBonded(DeviceItem d) =>
+      _bondedTypes[d.mac] == BondedDevice.typeClassic;
+
+  bool _bondedLoaded = false;
+  bool get bondedLoaded => _bondedLoaded;
+
+  /// 用户在本次会话手动断开过：断开后不再自动重连，直到用户重新手动连接或重启 App
+  bool _manualDisconnect = false;
+
+  /// 自动连接进行中，避免启动/回到前台/页面进入重复触发
+  bool _autoConnectBusy = false;
+
+  /// 读取系统蓝牙已配对设备：只刷新列表，不影响原有扫描流程；
+  /// 未授权/不支持时静默保持空列表（Android 12+ 需 BLUETOOTH_CONNECT）
+  Future<void> refreshBondedDevices() async {
+    if (link.isDemo) return;
+    try {
+      final list = await platform.bondedDevices();
+      _bonded
+        ..clear()
+        ..addAll(list.map((e) => DeviceItem(
+              id: e.mac,
+              name: e.name,
+              mac: e.mac,
+              rssi: -99,
+            )));
+      _bondedTypes
+        ..clear()
+        ..addEntries(list.map((e) => MapEntry<String, int>(e.mac, e.type)));
+    } catch (_) {
+      // 平台通道不可用（测试/桌面/权限不足）时保留现有列表
+    }
+    _bondedLoaded = true;
+    notifyListeners();
+  }
+
+  /// 自动连接系统已配对设备（无需扫描、无需手动点连接）：
+  /// 触发时机：App 启动 init、回到前台、授权成功后。
+  /// 目标选择：优先“上次连接过的设备”（历史记录）且仍在系统已配对列表中；
+  /// 否则若系统已配对 BLE 设备只有 1 台就直接连它；多台且无历史时不猜。
+  /// 用户手动断开后不自动重连；已有连接/正在扫描/演示模式时不动。
+  Future<void> autoConnectIfPossible() async {
+    if (link.isDemo || _autoConnectBusy) return;
+    _autoConnectBusy = true;
+    try {
+      await refreshBondedDevices();
+      if (_manualDisconnect) return;
+      if (link.state.ready || link.state.isBusy || link.scanning) {
+        return;
+      }
+      if (_bonded.isEmpty) return;
+      // 经典蓝牙（耳机等）无法建立 GATT 连接，不参与自动连接
+      final connectable = _bonded.where((d) => !isClassicBonded(d)).toList();
+      if (connectable.isEmpty) return;
+      DeviceItem? target;
+      if (_history.isNotEmpty) {
+        final mac = _history.first.mac.toUpperCase();
+        for (final d in connectable) {
+          if (d.mac.toUpperCase() == mac) {
+            // 系统侧暂时取不到名称时用历史里的名字兜底
+            target = d.name.trim().isEmpty && _history.first.name.trim().isNotEmpty
+                ? DeviceItem(
+                    id: d.mac,
+                    name: _history.first.name,
+                    mac: d.mac,
+                    rssi: d.rssi,
+                  )
+                : d;
+            break;
+          }
+        }
+      }
+      if (target == null && connectable.length == 1) target = connectable.single;
+      if (target == null) return;
+      // 双重检查：读取已配对列表期间用户可能已发起扫描/连接
+      if (link.state.ready || link.state.isBusy || link.scanning) {
+        return;
+      }
+      _log(
+        LogLevel.info,
+        '连接',
+        '自动连接系统已配对设备 ${target.displayName}（${target.mac}）',
+        source: LogSource.ble,
+      );
+      await connect(target);
+    } finally {
+      _autoConnectBusy = false;
+    }
+  }
 
   String _scanFilter = '';
   String get scanFilter => _scanFilter;
@@ -136,7 +243,7 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
-  bool get scanning => link.state == LinkState.scanning;
+  bool get scanning => link.scanning;
 
   /* ------------------------------ 扫描阶段 ------------------------------ */
 
@@ -196,8 +303,9 @@ class AppController extends ChangeNotifier {
   }
 
   /// 开始扫描：先判权限/蓝牙开关，再进扫描阶段并启动进度计时
+  /// 已连接（ready）时也允许扫描附近设备，连接、心跳与指令下发不受影响
   Future<void> startScan() async {
-    if (link.state.ready || link.state.isBusy) return;
+    if (link.state.isBusy || link.isDemo) return;
 
     _scanError = '';
     if (!link.isDemo) {
@@ -304,6 +412,7 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> connect(DeviceItem dev) async {
+    _manualDisconnect = false;
     _resetScanUi();
     _faults.clear();
     _faultLoaded = false;
@@ -321,6 +430,7 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> connectDemo() async {
+    _manualDisconnect = false;
     _resetScanUi();
     _faults.clear();
     _faultLoaded = false;
@@ -328,6 +438,7 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> disconnect() async {
+    _manualDisconnect = true;
     await link.disconnect();
     _live = _live.cleared();
     _faults.clear();
@@ -406,8 +517,8 @@ class AppController extends ChangeNotifier {
         final m = BikeParsers.logText(f);
         final text = (m?['text'] as String?) ?? '';
         if (text.isNotEmpty) {
-          _log(LogLevel.info, '终端', text,
-              source: LogSource.terminal, notify: false);
+          // 协议 V1.5 3.1.1.3 终端日志只落盘到 mcudebug.ini，不再写入运行日志 bike_log
+          _appendMcuDebug(text);
         }
         break;
       case BikeCmd.upBodyFrame:
@@ -431,8 +542,27 @@ class AppController extends ChangeNotifier {
       case BikeCmd.upMac:
         final m = BikeParsers.mac(f);
         if (m != null) {
-          _log(LogLevel.info, '连接', '终端 MAC ${m['mac']}',
+          final bound = m['bound'] == true ? '已绑定' : '未绑定';
+          _log(LogLevel.info, '连接', '终端绑定信息：$bound · MAC ${m['mac']}',
               source: LogSource.terminal, notify: false);
+        }
+        break;
+      case BikeCmd.upSettings:
+        // 协议 V1.5：终端可主动上报车辆设置整包（19 字段）
+        final r = BikeParsers.vehicleSettings(f);
+        if (r != null) {
+          final st = _applyParamMap(r.toParamValues());
+          if (st.applied > 0) {
+            _log(
+              LogLevel.info,
+              '设置',
+              '收到终端车辆设置：已应用 ${st.applied} 项'
+                  '${st.skipped > 0 ? '（跳过 ${st.skipped} 项）' : ''}',
+              source: LogSource.terminal,
+              notify: false,
+            );
+            notifyListeners();
+          }
         }
         break;
     }
@@ -526,11 +656,53 @@ class AppController extends ChangeNotifier {
 
   num valueOf(String code) => _params[code] ?? 0;
 
-  /// 修改参数（仅记录，点击保存才下发）
+  /// 修改参数（仅记录，不下发；界面请用 [applyParam] 实现「修改即下发」）
   String? setParamValue(String code, num value) {
     final err = _applyParam(code, value);
     notifyListeners();
     return err;
+  }
+
+  /// 未连接设备时修改参数留给界面的提示（界面据此区分普通提示与错误 Toast）
+  static const String offlineParamMsg = '未连接设备，修改未下发';
+
+  /// 修改单项参数并立即下发对应协议帧（协议 V1.5 3.2.1.5 一帧一项）
+  ///
+  /// * 值未变化不重复下发；改回终端已有值（撤销修改）也不需要下发；
+  /// * 未连接/未握手时只更新界面值并标脏，返回 [offlineParamMsg]；
+  /// * 下发成功后更新基线并清掉脏标记，失败则保留脏标记并返回错误。
+  Future<String?> applyParam(String code, num value) async {
+    final def = ParamCatalog.byCode(code);
+    if (def == null) return '未知参数 $code';
+    final prev = _params[code];
+    final err = _applyParam(code, value);
+    if (err != null) return err;
+    if (prev == value) return null; // 值未变化，不重复下发
+    if (_saved[code] == value) return null; // 改回终端已有值，无需下发
+    if (!link.handshaked) return offlineParamMsg;
+    return _sendParam(def);
+  }
+
+  /// 下发单项参数并同步基线（调用方保证参数值合法）
+  Future<String?> _sendParam(ParamDef def) async {
+    final value = _params[def.code]!;
+    final ok = await link.setParam(def.index, def.encode(value));
+    if (!ok) {
+      _log(LogLevel.error, '设置', '${def.code} ${def.name} 下发失败',
+          source: LogSource.app);
+      notifyListeners();
+      return '下发失败，请检查连接状态';
+    }
+    // 下发期间若用户又改了值，交给后一次下发去更新基线
+    if (_params[def.code] == value) {
+      _saved[def.code] = value;
+      _dirty.remove(def.code);
+    }
+    _log(LogLevel.info, '设置',
+        '${def.code} ${def.name} 已下发：${def.format(value)}',
+        source: LogSource.app);
+    notifyListeners();
+    return null;
   }
 
   /// 写入单项参数但不发通知（导入时批量调用，末尾统一刷新一次）
@@ -569,10 +741,13 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// 保存：仅下发发生变更的项（协议 3.2.1.9 一帧一项）
-  Future<String> saveParams() async {
-    if (!link.handshaked) return '请先连接设备并完成握手';
-    if (_dirty.isEmpty) return '没有需要保存的修改';
+  /// 把当前所有变更项按参数编号升序逐项下发（协议 V1.5 3.2.1.5 一帧一项）
+  ///
+  /// 供导入 TXT 后自动下发与「保存」入口复用。单帧失败即中断并保留剩余脏项；
+  /// 返回 null 表示全部下发成功。单帧之间留 120 ms，避免终端写参数区来不及响应。
+  Future<String?> pushDirtyParams() async {
+    if (_dirty.isEmpty) return null;
+    if (!link.handshaked) return offlineParamMsg;
     final errs = ParamCatalog.validate(_params);
     if (errs.isNotEmpty) return errs.first;
 
@@ -582,33 +757,44 @@ class AppController extends ChangeNotifier {
     _savingParams = true;
     notifyListeners();
 
-    var failed = 0;
-    for (final code in codes) {
-      final def = ParamCatalog.byCode(code);
+    String? firstErr;
+    for (var i = 0; i < codes.length; i++) {
+      final def = ParamCatalog.byCode(codes[i]);
       if (def == null) continue;
-      final ok = await link.setParam(def.index, def.encode(_params[code]!));
-      if (!ok) {
-        failed++;
-        break;
-      }
-      _saved[code] = _params[code]!;
-      _dirty.remove(code);
+      firstErr = await _sendParam(def);
+      if (firstErr != null) break;
       // 一帧一项：给终端留出写参数区的时间，避免连发丢帧
-      await Future<void>.delayed(const Duration(milliseconds: 120));
+      if (i < codes.length - 1) {
+        await Future<void>.delayed(const Duration(milliseconds: 120));
+      }
     }
 
     _savingParams = false;
+    final done = codes.where((code) => !_dirty.contains(code)).toList();
+    final pending = codes.length - done.length;
     _log(
-      failed == 0 ? LogLevel.info : LogLevel.error,
+      firstErr == null ? LogLevel.info : LogLevel.error,
       '设置',
-      failed == 0 ? '车辆设置下发完成：${codes.join('/')}' : '车辆设置下发中断，失败 ${failed} 项',
+      firstErr == null
+          ? '车辆设置下发完成：${done.join('/')}'
+          : '车辆设置下发中断，失败 $pending 项',
       source: LogSource.app,
     );
     notifyListeners();
-    return failed == 0 ? '' : '下发失败，请检查连接后重试';
+    return firstErr;
   }
 
-  /* ---------------------- 终端设置同步（协议 V1.4 · 0x06） ---------------------- */
+  /// 保存：仅下发发生变更的项（协议 V1.5 3.2.1.5 一帧一项）
+  ///
+  /// 界面已改为「修改即下发」，「保存设置」按钮暂时隐藏；保留该入口供复用。
+  Future<String> saveParams() async {
+    if (!link.handshaked) return '请先连接设备并完成握手';
+    if (_dirty.isEmpty) return '没有需要保存的修改';
+    final err = await pushDirtyParams();
+    return err ?? '';
+  }
+
+  /* ---------------------- 终端设置同步（协议 V1.5 · 0x06） ---------------------- */
 
   bool _syncingParams = false;
   int _lastSyncCount = 0;
@@ -631,10 +817,48 @@ class AppController extends ChangeNotifier {
   /// 最近一次同步的失败原因（空串 = 无错误）
   String get syncError => _syncError;
 
+  /// 批量应用终端回传的设置（同步请求与终端主动上报共用）
+  ///
+  /// 规则：
+  /// * 只接受 [ParamCatalog] 中定义的 P 码；
+  /// * 越界值丢弃并计 skipped；
+  /// * 正被用户编辑（已标脏）的项不覆盖，计 skipped；
+  /// * 按 P 码升序应用，保证 P21 先于 P22 做交叉校验。
+  _ParamApplyStats _applyParamMap(Map<int, num> map) {
+    final st = _ParamApplyStats();
+    final entries = map.entries
+        .where((e) => ParamCatalog.byIndex(e.key) != null)
+        .toList()
+      ..sort((a, b) => a.key.compareTo(b.key));
+    for (final e in entries) {
+      final def = ParamCatalog.byIndex(e.key)!;
+      final v = e.value;
+      if (!def.valid(v)) {
+        st.skipped++;
+        continue;
+      }
+      if (_dirty.contains(def.code)) {
+        st.skipped++;
+        continue;
+      }
+      if (def.code == 'P22') {
+        final p21 = _params['P21'] ?? 48;
+        if (v < p21 - 12 || v > p21) {
+          st.skipped++;
+          continue;
+        }
+      }
+      _params[def.code] = v;
+      _saved[def.code] = v;
+      st.applied++;
+    }
+    return st;
+  }
+
   /// 进入车辆设置页时向终端索取车辆设置并回填界面
   ///
-  /// 协议 V1.4 3.2.1.9「请求命令」：Data0 = 2（车辆设置信息）、Data1 = 1（开始），
-  /// 终端随后以 3.1.1.6 的 0x06 帧一帧一项回传。
+  /// 协议 V1.5 3.2.1.6「请求命令」：Data1 = 2（车辆设置信息）、Data2 = 1（开始），
+  /// 终端随后以 3.1.1.6 的 0x06 整包（19 字段）帧回传。
   ///
   /// 回填规则：
   /// * 用终端值同时刷新「当前值」与「基线」，因此同步完不会误标「已修改」；
@@ -653,39 +877,12 @@ class AppController extends ChangeNotifier {
     notifyListeners();
 
     var applied = 0;
-    var skipped = 0;
     try {
       final map = await link.syncSettings();
-      final entries = map.entries
-          .where((e) => ParamCatalog.byIndex(e.key) != null)
-          .toList()
-        ..sort((a, b) => a.key.compareTo(b.key)); // P21 先于 P22，交叉校验才成立
-
-      for (final e in entries) {
-        final def = ParamCatalog.byIndex(e.key)!;
-        final v = e.value;
-        if (!def.valid(v)) {
-          skipped++;
-          continue;
-        }
-        if (_dirty.contains(def.code)) {
-          skipped++;
-          continue;
-        }
-        if (def.code == 'P22') {
-          final p21 = _params['P21'] ?? 48;
-          if (v < p21 - 12 || v > p21) {
-            skipped++;
-            continue;
-          }
-        }
-        _params[def.code] = v;
-        _saved[def.code] = v;
-        applied++;
-      }
-
-      _lastSyncCount = applied;
-      _lastSyncSkipped = skipped;
+      final st = _applyParamMap(map);
+      applied = st.applied;
+      _lastSyncCount = st.applied;
+      _lastSyncSkipped = st.skipped;
       if (applied > 0) {
         _lastSyncAt = DateTime.now();
       } else {
@@ -695,7 +892,7 @@ class AppController extends ChangeNotifier {
         applied > 0 ? LogLevel.info : LogLevel.warn,
         '设置',
         applied > 0
-            ? '已从终端同步 $applied 项设置${skipped > 0 ? '（跳过 $skipped 项）' : ''}'
+            ? '已从终端同步 $applied 项设置${_lastSyncSkipped > 0 ? '（跳过 $_lastSyncSkipped 项）' : ''}'
             : '车辆设置同步未获取到数据，终端可能不支持读取',
         source: LogSource.app,
       );
@@ -724,7 +921,7 @@ class AppController extends ChangeNotifier {
     final b = StringBuffer();
     b.writeln('# HowRide 车辆设置 / Vehicle parameters');
     b.writeln('# 格式 Format：${ParamCatalog.txtFormat}');
-    b.writeln('# 协议 Protocol：BLE V1.4');
+    b.writeln('# 协议 Protocol：BLE V1.5');
     b.writeln('# 导出时间 Exported：${DateTime.now().toIso8601String()}');
     b.writeln('# APP：$appVersion  |  语言 Lang：$lang');
     b.writeln('# 终端 Device：'
@@ -733,7 +930,7 @@ class AppController extends ChangeNotifier {
     b.writeln('#');
     b.writeln('# 说明：每行「P编号=数值」，= 后为界面值（P04/P22 保留一位小数）；');
     b.writeln('#      行尾 # 之后是注释，导入时忽略；同一编号出现多次以最后一次为准。');
-    b.writeln('#      导入只改界面值并标记「已修改」，确认无误后点「保存设置」下发。');
+    b.writeln('#      导入后变更项会立即逐项下发到终端（一帧一项）。');
     b.writeln();
     b.write(ParamCatalog.encodeTxt(_params));
     return b.toString();
@@ -771,7 +968,7 @@ class AppController extends ChangeNotifier {
     return ok;
   }
 
-  /// 解析一段配置 TXT 并写入界面值（不下发）
+  /// 解析一段配置 TXT 并写入界面值（本函数不下发；界面导入后调用 [pushDirtyParams] 逐项下发）
   ///
   /// 按参数编号升序应用，保证 P21（电压类型）先于 P22（欠压值）落位，
   /// 否则 P22 的交叉校验会拿旧的 P21 去比对。
@@ -803,7 +1000,7 @@ class AppController extends ChangeNotifier {
       applied > 0 ? LogLevel.info : LogLevel.error,
       t('设置'),
       applied > 0
-          ? t('已导入车辆配置 {n} 项，待确认后下发',
+          ? t('已导入车辆配置 {n} 项',
               <String, String>{'n': '$applied'})
           : t('车辆配置导入失败：没有可应用的参数'),
       source: LogSource.app,
@@ -951,7 +1148,7 @@ class AppController extends ChangeNotifier {
       if (r.uri == null) return '未获取到文件';
       final bytes = await NativeBridge.readFileBytes(r.uri!);
       if (bytes.isEmpty) return '文件为空或无法读取';
-      final name = r.name ?? 'firmware.bin';
+      final name = r.name ?? 'firmware.fot';
       _pkg = OtaPackage.fromBytes(name, bytes);
       _otaAgree = false;
       _otaResult = null;
@@ -1105,7 +1302,7 @@ class AppController extends ChangeNotifier {
     final list = filteredLogs(source: source, level: level, keyword: keyword);
     final b = StringBuffer();
     b.writeln('# 蓝牙手机 APP 调试日志 / Bike BLE App debug log');
-    b.writeln('# 协议 Protocol：BLE V1.4');
+    b.writeln('# 协议 Protocol：BLE V1.5');
     b.writeln('# 导出时间 Exported：${DateTime.now().toIso8601String()}');
     b.writeln('# APP：$appVersion  |  语言 Lang：$lang');
     if (_platformText.isNotEmpty) b.writeln('# 平台 Platform：$_platformText');
@@ -1150,13 +1347,59 @@ class AppController extends ChangeNotifier {
     return b.toString();
   }
 
-  /// 保存日志为 TXT 文件（系统「下载/文档」目录）
+  /// 终端日志（0x03）落盘队列：串行追加，保证按到达顺序逐行写入 mcudebug.ini
+  Future<void> _mcuDebugWrite = Future<void>.value();
+
+  void _appendMcuDebug(String text) {
+    final body = text.trim();
+    if (body.isEmpty) return;
+    // 一条日志写一行；文本自带换行时按行规整为 \n，保证行号连续
+    final data = '${body.replaceAll(RegExp(r'\r\n?'), '\n')}\n';
+    _mcuDebugWrite = _mcuDebugWrite.then((_) async {
+      try {
+        await NativeBridge.appendPrivateFile(mcuDebugFile, data,
+            maxLines: mcuDebugLimit);
+      } catch (_) {
+        // 写私有文件失败不影响主流程，运行日志仍会保留
+      }
+    });
+  }
+
+  /// 保存日志为 TXT 文件（系统「下载/文档」目录），同时导出 mcudebug.ini
+  String? _mcuDebugExportPath;
+  String? get mcuDebugExportPath => _mcuDebugExportPath;
+
   Future<String?> exportLogs() async {
-    final name = 'bike_log_${_stamp()}.txt';
+    final stamp = _stamp();
+    final name = 'bike_log_$stamp.txt';
     final path = await NativeBridge.exportText(name, buildLogTxt());
+    if (path == null) {
+      _mcuDebugExportPath = null;
+      return null;
+    }
+    // 等队列落盘后再读，避免刚收到的日志漏导
+    await _mcuDebugWrite;
+    _mcuDebugExportPath = await _exportMcuDebug(stamp);
+    _log(LogLevel.info, t('存储'), '${t('日志已导出：{p}', <String, String>{'p': path})}',
+        source: LogSource.app);
+    return path;
+  }
+
+  /// 把应用私有目录的 mcudebug.ini 导出到公共目录（无内容时不导出）
+  ///
+  /// 导出文件名带时间戳（`mcudebug_yyyyMMdd_HHmmss.ini`），与 bike_log 同一时刻戳。
+  Future<String?> _exportMcuDebug(String stamp) async {
+    final content = await NativeBridge.readPrivateFile(mcuDebugFile);
+    if (content.isEmpty) return null;
+    final path =
+        await NativeBridge.exportText('mcudebug_$stamp.ini', content);
     if (path != null) {
-      _log(LogLevel.info, t('存储'), '${t('日志已导出：{p}', <String, String>{'p': path})}',
-          source: LogSource.app);
+      _log(
+          LogLevel.info,
+          t('存储'),
+          t('mcudebug.ini 已导出：{p}', <String, String>{'p': path}),
+          source: LogSource.app,
+          notify: false);
     }
     return path;
   }
@@ -1230,6 +1473,8 @@ class AppController extends ChangeNotifier {
     _log(LogLevel.info, '系统', 'APP $appVersion 启动，$_platformText',
         source: LogSource.app);
     notifyListeners();
+    // 启动自动连接系统已配对设备（未授权/未配对时静默跳过）
+    await autoConnectIfPossible();
   }
 
   Future<bool> requestPermissions() async {
@@ -1268,4 +1513,10 @@ class AppController extends ChangeNotifier {
     link.dispose();
     super.dispose();
   }
+}
+
+/// 一次终端设置回填的统计（应用 / 跳过项数）
+class _ParamApplyStats {
+  int applied = 0;
+  int skipped = 0;
 }

@@ -1,12 +1,16 @@
-/// P04 车辆设置：18 项车身参数（6 组），仅下发变更项
+/// P04 车辆设置：18 项车身参数（6 组），修改即下发
+///
+/// 协议 V1.5 3.2.1.5 车辆设置写入是「一帧一项」：修改单项参数后立即下发
+/// 一帧 0x05（SEQ + P 码十进制 + 参数值），不再等统一的「保存设置」。
+/// 「保存设置」按钮暂时隐藏（[_showSaveButton]），下方说明文字随之上移。
 ///
 /// V2.1 新增「配置导入导出」：把当前 18 项参数保存为 TXT、导入已有 TXT 恢复、
 /// 以及把生成的 TXT 直接分享出去，便于批量生产配置与售后维护。
-/// 导入只更新界面值并标脏，仍需点「保存设置」才下发。
+/// 导入后已连接且有变更项时会立即逐项下发；未连接时仅更新界面值并标脏。
 ///
-/// V2.1（本次）：按协议 V1.4 补上「读取」——进入本页即下发 0x06 请求命令
-/// （Data0 = 2 车辆设置信息，Data1 = 1 开始），终端随后以 0x06 帧一帧一项
-/// 回传，回填界面并把回传值作为「已保存」基线，因此同步完不会误标「已修改」。
+/// V2.1（本次）：按协议 V1.5 补上「读取」——进入本页即下发 0x06 请求命令
+/// （Data1 = 2 车辆设置信息，Data2 = 1 开始），终端随后以 0x06 整包
+/// （19 字段）回传，回填界面并把回传值作为「已保存」基线，因此同步完不会误标「已修改」。
 library;
 
 // ignore: deprecated_member_use
@@ -39,6 +43,11 @@ class _VehiclePageState extends State<VehiclePage> {
 
   /// 只在首次进入时自动同步一次（从别的页面返回不应再次打断）
   bool _autoSyncPending = true;
+
+  /// 暂时隐藏「保存设置」按钮：车辆设置已改为「修改即下发」。
+  ///
+  /// 保留按钮与 [_save] 的完整实现，后续需要恢复时改为 true 即可。
+  static bool _showSaveButton = false;
 
   @override
   void initState() {
@@ -89,7 +98,7 @@ class _VehiclePageState extends State<VehiclePage> {
         children: <Widget>[
           PageHead(
             title: T('车辆设置'),
-            sub: T('车身参数需连接设备后设置，仅下发发生变更的项。'),
+            sub: T('修改参数后立即下发到终端（协议 3.2.1.5 一帧一项）。'),
           ),
           _syncBanner(context, c),
           if (!ready)
@@ -97,7 +106,7 @@ class _VehiclePageState extends State<VehiclePage> {
               text: c.link.state.isBusy
                   ? T('正在{state}，请稍候…',
                       <String, String>{'state': T(c.link.state.label)})
-                  : T('未连接设备，可以浏览与预填参数，但保存不会下发。'),
+                  : T('未连接设备，可以浏览与预填参数，但修改不会下发。'),
               tone: BannerTone.warn,
               actionLabel: T('去连接'),
               onAction: () => Navigator.of(context).pop(),
@@ -105,20 +114,22 @@ class _VehiclePageState extends State<VehiclePage> {
           _configCard(context, c),
           ...ParamCatalog.groups.map((g) => _group(context, c, g)),
           const SizedBox(height: 12),
-          FilledButton(
-            onPressed: ready && c.hasDirty && !c.savingParams
-                ? () => _save(context, c)
-                : null,
-            child: Text(
-              c.savingParams
-                  ? T('保存中…')
-                  : (c.hasDirty
-                      ? T('保存设置（{n} 项）',
-                          <String, String>{'n': '${c.dirtyCodes.length}'})
-                      : T('保存设置')),
+          if (_showSaveButton) ...<Widget>[
+            FilledButton(
+              onPressed: ready && c.hasDirty && !c.savingParams
+                  ? () => _save(context, c)
+                  : null,
+              child: Text(
+                c.savingParams
+                    ? T('保存中…')
+                    : (c.hasDirty
+                        ? T('保存设置（{n} 项）',
+                            <String, String>{'n': '${c.dirtyCodes.length}'})
+                        : T('保存设置')),
+              ),
             ),
-          ),
-          const SizedBox(height: 8),
+            const SizedBox(height: 8),
+          ],
           Text(
             T('P06 为 5S 协议参数，锂电 2 号协议下不生效；' 'P22 取值须在 P21−12 ~ P21 之间；' '进入本页会自动向终端同步设置，回传值以终端为准。'),
             style: AppText.meta,
@@ -150,7 +161,7 @@ class _VehiclePageState extends State<VehiclePage> {
       text = t('未连接终端，无法同步设置');
       tone = BannerTone.warn;
     } else {
-      text = t('进入本页会自动向终端索取设置（协议 V1.4 CMD 0x06），'
+      text = t('进入本页会自动向终端索取设置（协议 V1.5 CMD 0x06），'
           '终端未应答时可直接在下方填写参数。');
       tone = BannerTone.info;
     }
@@ -166,12 +177,23 @@ class _VehiclePageState extends State<VehiclePage> {
   }
 
   /// 下发 0x06 请求命令并回填；[silent] 为 true 时不弹提示（自动同步用）
+  ///
+  /// 同步会跳过已标脏（离线修改）的项；若同步后仍有变更项未下发，
+  /// 这里自动逐项补发，保证「修改即下发」在重新连上后也能补齐。
   Future<void> _sync(BuildContext context, AppController c,
       {bool silent = false}) async {
     final n = await c.syncParamsFromDevice();
     if (!mounted) return;
     // 输入框缓存了 controller，回填后必须同步文本，否则还显示旧值
     _syncControllers(c);
+    if (c.link.handshaked && c.hasDirty) {
+      final err = await c.pushDirtyParams();
+      if (!mounted) return;
+      _syncControllers(c);
+      if (err != null && !silent && context.mounted) {
+        showToast(context, err, error: true);
+      }
+    }
     if (silent || !context.mounted) return;
     if (n > 0) {
       showToast(context,
@@ -194,7 +216,7 @@ class _VehiclePageState extends State<VehiclePage> {
               Text(
                 t('把当前 18 项参数保存为 TXT（人可读、程序可解析），'
                     '或导入已有配置快速恢复，适合批量生产与售后维护。'
-                    '导入只更新界面值，确认无误后点底部「保存设置」下发。'),
+                    '导入后的变更项会立即下发到终端。'),
                 style: AppText.meta,
               ),
               const SizedBox(height: 10),
@@ -277,6 +299,12 @@ class _VehiclePageState extends State<VehiclePage> {
         errors: <String>['$e'],
       );
     }
+    // 导入后界面值已变化：已连接且存在变更项时立即逐项下发（一帧一项）
+    var pushErr = '';
+    final didPush = r != null && c.link.handshaked && c.hasDirty;
+    if (didPush) {
+      pushErr = await c.pushDirtyParams() ?? '';
+    }
     if (mounted) setState(() => _busy = false);
     if (!context.mounted || r == null) return; // null = 用户取消选择
 
@@ -284,25 +312,44 @@ class _VehiclePageState extends State<VehiclePage> {
     _syncControllers(c);
 
     if (r.ok && r.errors.isEmpty && r.unknownKeys.isEmpty) {
-      showToast(
-        context,
-        c.t('已导入 {n} 项，确认后点「保存设置」下发',
-            <String, String>{'n': '${r.applied}'}),
-      );
+      if (pushErr.isNotEmpty) {
+        showToast(context, pushErr, error: true);
+      } else if (didPush) {
+        showToast(
+          context,
+          c.t('已导入 {n} 项并下发', <String, String>{'n': '${r.applied}'}),
+        );
+      } else if (c.link.handshaked) {
+        showToast(
+          context,
+          c.t('已导入 {n} 项', <String, String>{'n': '${r.applied}'}),
+        );
+      } else {
+        showToast(
+          context,
+          c.t('已导入 {n} 项（未连接终端，暂未下发）',
+              <String, String>{'n': '${r.applied}'}),
+        );
+      }
       return;
+    }
+    if (pushErr.isNotEmpty) {
+      showToast(context, pushErr, error: true);
     }
     await showInfoDialog(
       context,
       title: c.t('导入结果'),
-      content: _importSummary(c, r),
+      content: _importSummary(c, r,
+          sent: c.link.handshaked && pushErr.isEmpty),
     );
   }
 
   /// 把导入结果整理成逐条可读文本
-  String _importSummary(AppController c, ParamsImportResult r) {
+  String _importSummary(AppController c, ParamsImportResult r,
+      {bool sent = false}) {
     final t = c.t;
     final b = StringBuffer();
-    b.writeln(t('已应用 {n} 项（界面值已更新，尚未下发）',
+    b.writeln(t('已应用 {n} 项（界面值已更新）',
         <String, String>{'n': '${r.applied}'}));
     if (r.skipped > 0) {
       b.writeln(t('另有 {n} 项被拒绝', <String, String>{'n': '${r.skipped}'}));
@@ -321,7 +368,9 @@ class _VehiclePageState extends State<VehiclePage> {
       b.writeln(t('未做任何修改，原有参数保持不变。'));
     } else {
       b.writeln();
-      b.writeln(t('确认无误后，点底部「保存设置」把改动下发到终端。'));
+      b.writeln(sent
+          ? t('变更项已逐项下发到终端。')
+          : t('变更项暂未下发。'));
     }
     return b.toString().trimRight();
   }
@@ -479,16 +528,19 @@ class _VehiclePageState extends State<VehiclePage> {
     }
   }
 
-  void _apply(AppController c, ParamDef def, num v) {
-    final err = c.setParamValue(def.code, v);
+  /// 修改单项参数：立即下发对应协议帧（协议 V1.5 3.2.1.5 一帧一项）
+  Future<void> _apply(AppController c, ParamDef def, num v) async {
+    final err = await c.applyParam(def.code, v);
+    if (!mounted) return;
+    final offline = err == AppController.offlineParamMsg;
     setState(() {
-      if (err == null) {
+      if (err == null || offline) {
         _errors.remove(def.code);
       } else {
         _errors[def.code] = err;
       }
     });
-    if (err != null) showToast(context, err, error: true);
+    if (err != null) showToast(context, err, error: !offline);
   }
 
   Future<void> _save(BuildContext context, AppController c) async {

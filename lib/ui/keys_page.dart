@@ -1,4 +1,4 @@
-/// P03 按键操作：8 个基本按键 + 复位，含二次确认与发送历史
+/// P03 按键操作：8 个基本按键 + 设备绑定/解绑 + 复位，含二次确认与发送历史
 library;
 
 // ignore: deprecated_member_use
@@ -33,6 +33,8 @@ class _KeysPageState extends State<KeysPage> {
     <Object>[CtrlAction.gearUp, T('档位 +'), Icons.add_circle_outline, false],
     <Object>[CtrlAction.gearDown, T('档位 −'), Icons.remove_circle_outline, false],
     <Object>[CtrlAction.horn, T('喇叭'), Icons.volume_up_outlined, false],
+    <Object>[CtrlAction.bind, T('设备绑定'), Icons.link, false],
+    <Object>[CtrlAction.unbind, T('设备解绑'), Icons.link_off, false],
   ];
 
   @override

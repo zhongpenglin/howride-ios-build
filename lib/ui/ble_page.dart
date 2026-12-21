@@ -3,6 +3,9 @@
 /// 交互对齐参考实现：一个"扫描卡"承担全部反馈——
 /// 扫描前是静态图标与「开始扫描」，扫描中是雷达旋转 + 已发现台数 + 进度条，
 /// 结束后给出「扫描完成/N 台」「未发现设备」等结论，按钮随阶段切换。
+///
+/// 另加「系统已配对设备」区块：读取系统蓝牙设置中已配对的 BLE 设备，
+/// 可直接点击连接（仍由 App 建立 GATT，跳过扫描），原有扫描流程保持不变。
 library;
 
 // ignore: deprecated_member_use
@@ -23,17 +26,30 @@ class BlePage extends StatefulWidget {
   State<BlePage> createState() => _BlePageState();
 }
 
-class _BlePageState extends State<BlePage> {
+class _BlePageState extends State<BlePage> with WidgetsBindingObserver {
   late final TextEditingController _filter;
 
   @override
   void initState() {
     super.initState();
     _filter = TextEditingController();
+    WidgetsBinding.instance.addObserver(this);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) AppScope.of(context).refreshBondedDevices();
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // 用户去系统蓝牙设置配对后切回 App：自动刷新已配对列表
+    if (state == AppLifecycleState.resumed && mounted) {
+      AppScope.of(context).refreshBondedDevices();
+    }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _filter.dispose();
     super.dispose();
   }
@@ -52,7 +68,7 @@ class _BlePageState extends State<BlePage> {
         actions: <Widget>[
           IconButton(
             tooltip: t('重新扫描'),
-            onPressed: phase == ScanPhase.scanning || connected
+            onPressed: phase == ScanPhase.scanning || link.state.isBusy
                 ? null
                 : () => c.startScan(),
             icon: const Icon(Icons.refresh),
@@ -80,7 +96,12 @@ class _BlePageState extends State<BlePage> {
               actionLabel: t('去授权'),
               onAction: () async {
                 final ok = await c.requestPermissions();
-                if (!context.mounted || ok) return;
+                if (ok) {
+                  // 授权成功后刷新已配对列表，并尝试自动连接
+                  await c.autoConnectIfPossible();
+                  return;
+                }
+                if (!context.mounted) return;
                 showToast(context, t('权限被拒绝，可到系统设置中手动开启'),
                     error: true);
               },
@@ -94,6 +115,7 @@ class _BlePageState extends State<BlePage> {
             _connectedCard(context, c),
           ],
           _scanCard(context, c),
+          _bondedSection(context, c),
           if (c.visibleDevices.isNotEmpty ||
               phase == ScanPhase.scanning) ...<Widget>[
             SectionHead(t('设备列表'), trailing: t('{n} 台', <String, String>{
@@ -187,7 +209,6 @@ class _BlePageState extends State<BlePage> {
   Widget _scanCard(BuildContext context, AppController c) {
     final phase = c.scanPhase;
     final t = c.t;
-    final ready = c.link.state.ready;
 
     return AppCard(
       padding: const EdgeInsets.fromLTRB(16, 20, 16, 16),
@@ -272,30 +293,15 @@ class _BlePageState extends State<BlePage> {
             ),
           ],
           const SizedBox(height: 18),
-          _primaryButton(context, c, phase, ready),
+          _primaryButton(context, c, phase),
         ],
       ),
     );
   }
 
   Widget _primaryButton(
-      BuildContext context, AppController c, ScanPhase phase, bool ready) {
+      BuildContext context, AppController c, ScanPhase phase) {
     final t = c.t;
-    if (ready) {
-      return SizedBox(
-        width: double.infinity,
-        child: OutlinedButton.icon(
-          onPressed: () => c.disconnect(),
-          icon: const Icon(Icons.link_off, size: 18),
-          label: Text(t('断开连接')),
-          style: OutlinedButton.styleFrom(
-            foregroundColor: AppColors.danger,
-            side: const BorderSide(color: AppColors.line),
-            padding: const EdgeInsets.symmetric(vertical: 13),
-          ),
-        ),
-      );
-    }
     switch (phase) {
       case ScanPhase.scanning:
         return SizedBox(
@@ -399,6 +405,156 @@ class _BlePageState extends State<BlePage> {
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  /* ------------------------------ 系统已配对 ------------------------------ */
+
+  Widget _bondedSection(BuildContext context, AppController c) {
+    final t = c.t;
+    final list = c.bondedDevices;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        SectionHead(
+          t('系统已配对设备'),
+          trailing: list.isEmpty
+              ? null
+              : t('{n} 台', <String, String>{'n': '${list.length}'}),
+          action: TextButton.icon(
+            onPressed: () => c.refreshBondedDevices(),
+            icon: const Icon(Icons.refresh, size: 15),
+            label: Text(t('刷新')),
+            style: TextButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              minimumSize: const Size(0, 30),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+          ),
+        ),
+        if (list.isEmpty)
+          AppCard(
+            padding: const EdgeInsets.fromLTRB(12, 10, 10, 10),
+            child: Row(
+              children: <Widget>[
+                Expanded(
+                  child: Text(
+                    t('暂无系统已配对设备。在手机蓝牙设置中配对仪表后，回到本页即可直接连接。'),
+                    style: const TextStyle(
+                        fontSize: 11.5, color: AppColors.ink2, height: 1.45),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                TextButton(
+                  onPressed: c.openBluetoothSettings,
+                  child: Text(t('打开系统蓝牙设置')),
+                ),
+              ],
+            ),
+          )
+        else
+          ...list.map((d) => _bondedTile(context, c, d)),
+      ],
+    );
+  }
+
+  Widget _bondedTile(BuildContext context, AppController c, DeviceItem d) {
+    final t = c.t;
+    final classic = c.isClassicBonded(d);
+    final isConnecting = c.link.state == LinkState.connecting &&
+        c.link.device?.mac == d.mac;
+    final isConnected = c.link.device?.mac == d.mac && c.link.state.ready;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      // 经典蓝牙（耳机等）无法走 BLE GATT 连接：整卡置灰，按钮不可点
+      child: Opacity(
+        opacity: classic ? 0.5 : 1,
+        child: AppCard(
+          padding: const EdgeInsets.fromLTRB(12, 10, 10, 10),
+          child: Row(
+            children: <Widget>[
+              Container(
+                width: 34,
+                height: 34,
+                decoration: BoxDecoration(
+                  color: classic ? AppColors.line : AppColors.brandTint,
+                  borderRadius: BorderRadius.circular(AppRadius.xs),
+                ),
+                child: Icon(Icons.bluetooth,
+                    size: 18,
+                    color: classic ? AppColors.ink3 : AppColors.brand),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Row(
+                      children: <Widget>[
+                        Flexible(
+                          child: Text(
+                            d.displayName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                                fontSize: 13, fontWeight: FontWeight.w500),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        classic
+                            ? Tag(t('经典蓝牙'), tone: TagTone.gray)
+                            : Tag(t('系统已配对'), tone: TagTone.info),
+                      ],
+                    ),
+                    const SizedBox(height: 2),
+                    Text(d.mac, style: AppText.mono),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              if (classic)
+                SizedBox(
+                  height: 32,
+                  child: FilledButton(
+                    onPressed: null,
+                    style: FilledButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(horizontal: 14),
+                      minimumSize: const Size(0, 32),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    child: Text(t('不可用'),
+                        style: const TextStyle(fontSize: 12.5)),
+                  ),
+                )
+              else if (isConnecting)
+                const SizedBox(
+                  width: 22,
+                  height: 22,
+                  child: CircularProgressIndicator(strokeWidth: 2.2),
+                )
+              else if (isConnected)
+                Tag(t('当前'), tone: TagTone.ok)
+              else
+                SizedBox(
+                  height: 32,
+                  child: FilledButton(
+                    onPressed: c.link.state.isBusy || c.link.state.ready
+                        ? null
+                        : () => c.connect(d),
+                    style: FilledButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(horizontal: 14),
+                      minimumSize: const Size(0, 32),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    child: Text(t('连接'),
+                        style: const TextStyle(fontSize: 12.5)),
+                  ),
+                ),
+            ],
+          ),
+        ),
       ),
     );
   }
