@@ -1,0 +1,109 @@
+name: iOS simulator screenshots (App Store)
+
+# 手动触发：在 macOS 模拟器上安装 debug 版 App，截图 App Store 要求的两套尺寸：
+#   iPhone 6.9 英寸（1320×2868，如 iPhone 16 / 17 Pro Max）
+#   iPad 13 英寸（2064×2752，如 iPad Pro 13-inch）
+# 产物：artifact appstore-screenshots（PNG 文件，直接上传到 App Store Connect 截图页）
+# 说明：模拟器没有真实蓝牙设备，截图为主页（含演示模式入口）界面。
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  screenshots:
+    name: Capture App Store screenshots
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      BUNDLE_ID: com.haoke.bikeApp
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter 3.50.3
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.3'
+          channel: stable
+          cache: true
+
+      - name: Build iOS simulator app
+        run: |
+          set -euo pipefail
+          flutter pub get
+          flutter build ios --simulator --debug
+          du -sh build/ios/iphonesimulator/Runner.app
+
+      - name: Capture screenshots
+        run: |
+          set -euo pipefail
+          mkdir -p screenshots
+          python3 - <<'PY'
+          import json, os, re, subprocess, time
+
+          def sh(cmd, check=True, timeout=600):
+              print("+ " + " ".join(cmd), flush=True)
+              p = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout)
+              if check and p.returncode != 0:
+                  print(p.stdout[-2000:])
+                  print(p.stderr[-2000:])
+                  raise SystemExit("command failed: %s (%d)" % (" ".join(cmd), p.returncode))
+              return p.stdout.strip()
+
+          devices = json.loads(sh(["xcrun", "simctl", "list", "devices", "available", "--json"]))["devices"]
+          cands = []
+          for runtime, items in devices.items():
+              for d in items:
+                  if d.get("isAvailable", False):
+                      cands.append((runtime, d["name"], d["udid"]))
+
+          def rt_key(rt):
+              return [int(x) for x in re.findall(r"\d+", rt)]
+
+          def pick(patterns):
+              for pat in patterns:
+                  ms = [c for c in cands if re.search(pat, c[1])]
+                  if ms:
+                      ms.sort(key=lambda c: rt_key(c[0]), reverse=True)
+                      return ms[0]
+              return None
+
+          iphone = pick([r"iPhone 1[6789] Pro Max", r"iPhone \d+ Pro Max"])
+          ipad = pick([r"iPad Pro 13-inch", r"iPad Pro \(12\.9-inch\)"])
+          print("iphone:", iphone)
+          print("ipad:", ipad)
+          if not iphone or not ipad:
+              for c in cands:
+                  print("  available:", c)
+              raise SystemExit("required simulator devices not found")
+
+          app = "build/ios/iphonesimulator/Runner.app"
+          bid = os.environ["BUNDLE_ID"]
+          for tag, dev in (("iphone", iphone), ("ipad", ipad)):
+              _, name, udid = dev
+              safe = re.sub(r"[^A-Za-z0-9]+", "-", name).strip("-").lower()
+              out = "screenshots/%s-%s.png" % (tag, safe)
+              sh(["xcrun", "simctl", "boot", udid], check=False)
+              sh(["xcrun", "simctl", "bootstatus", udid, "-b"], timeout=600)
+              sh(["xcrun", "simctl", "status_bar", udid, "override",
+                  "--time", "9:41", "--batteryState", "charged", "--batteryLevel", "100",
+                  "--wifiBars", "3", "--cellularBars", "4"], check=False)
+              sh(["xcrun", "simctl", "install", udid, app])
+              sh(["xcrun", "simctl", "launch", udid, bid])
+              time.sleep(18)
+              sh(["xcrun", "simctl", "io", udid, "screenshot", out])
+              print(sh(["sips", "-g", "pixelWidth", "-g", "pixelHeight", out]))
+              sh(["xcrun", "simctl", "shutdown", udid], check=False)
+          PY
+
+      - name: Upload screenshots artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: appstore-screenshots
+          path: screenshots/*.png
+          if-no-files-found: error
+          retention-days: 7
