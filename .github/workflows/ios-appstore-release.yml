@@ -1,0 +1,256 @@
+name: iOS App Store Release (signed + upload)
+
+# 手动触发：构建带签名的 App Store IPA，并（可选）上传到 App Store Connect。
+# 与 ios-unsigned.yml 相互独立：未签名流程仍用于 Sideloadly 自签测试。
+#
+# 需要在仓库 Settings → Secrets and variables → Actions 中配置：
+#   IOS_TEAM_ID                      Apple Developer Team ID（10 位，如 ABCDE12345）
+#   IOS_DIST_CERT_P12_BASE64         Apple Distribution 证书 .p12 的 Base64
+#   IOS_DIST_CERT_PASSWORD           导出 .p12 时设置的密码
+#   IOS_APPSTORE_PROFILE_BASE64      App Store 描述文件 .mobileprovision 的 Base64
+# 仅上传 App Store Connect 时还需要：
+#   APPSTORE_CONNECT_API_KEY_ID       App Store Connect API Key 的 Key ID
+#   APPSTORE_CONNECT_API_ISSUER_ID    Issuer ID
+#   APPSTORE_CONNECT_API_PRIVATE_KEY  AuthKey_<KEY_ID>.p8 文件内容（原始多行文本）
+#
+# 详细操作与证书申请步骤见：交付/App Store 上架与更新流程.md
+
+on:
+  workflow_dispatch:
+    inputs:
+      upload_to_appstore:
+        description: '构建后上传到 App Store Connect（关闭则只生成签名 IPA 并保存为 artifact）'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-appstore-release
+  cancel-in-progress: false
+
+jobs:
+  release-ios:
+    name: Signed IPA + App Store Connect upload
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      BUNDLE_ID: com.haoke.bikeApp
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check required secrets
+        env:
+          IOS_TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
+          IOS_DIST_CERT_P12_BASE64: ${{ secrets.IOS_DIST_CERT_P12_BASE64 }}
+          IOS_DIST_CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
+          IOS_APPSTORE_PROFILE_BASE64: ${{ secrets.IOS_APPSTORE_PROFILE_BASE64 }}
+          APPSTORE_CONNECT_API_KEY_ID: ${{ secrets.APPSTORE_CONNECT_API_KEY_ID }}
+          APPSTORE_CONNECT_API_ISSUER_ID: ${{ secrets.APPSTORE_CONNECT_API_ISSUER_ID }}
+          APPSTORE_CONNECT_API_PRIVATE_KEY: ${{ secrets.APPSTORE_CONNECT_API_PRIVATE_KEY }}
+          UPLOAD_TO_APPSTORE: ${{ inputs.upload_to_appstore }}
+        run: |
+          set -euo pipefail
+          missing=0
+          # 用 printenv 读取，避免 bash 3.2（macOS 默认）不支持 ${!name:-}
+          check() {
+            local name="$1"
+            if [ -z "$(printenv "$name" || true)" ]; then
+              echo "::error::缺少 Repository Secret：$name"
+              missing=1
+            fi
+          }
+          for n in IOS_TEAM_ID IOS_DIST_CERT_P12_BASE64 IOS_DIST_CERT_PASSWORD IOS_APPSTORE_PROFILE_BASE64; do
+            check "$n"
+          done
+          if [ "$UPLOAD_TO_APPSTORE" = "true" ]; then
+            for n in APPSTORE_CONNECT_API_KEY_ID APPSTORE_CONNECT_API_ISSUER_ID APPSTORE_CONNECT_API_PRIVATE_KEY; do
+              check "$n"
+            done
+          fi
+          if [ "$missing" -ne 0 ]; then
+            echo "请先在仓库 Settings → Secrets and variables → Actions 配置上述 Secrets，详见 交付/App Store 上架与更新流程.md"
+            exit 1
+          fi
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Set up Flutter 3.50.3
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.3'
+          channel: stable
+          cache: true
+
+      - name: Show Flutter version
+        run: flutter --version
+
+      - name: Run tests
+        run: |
+          flutter pub get
+          flutter test
+
+      - name: Import signing certificate and provisioning profile
+        env:
+          IOS_TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
+          IOS_DIST_CERT_P12_BASE64: ${{ secrets.IOS_DIST_CERT_P12_BASE64 }}
+          IOS_DIST_CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
+          IOS_APPSTORE_PROFILE_BASE64: ${{ secrets.IOS_APPSTORE_PROFILE_BASE64 }}
+        run: |
+          set -euo pipefail
+          decode_b64() {
+            python3 -c 'import base64, sys; sys.stdout.buffer.write(base64.b64decode(sys.stdin.read()))'
+          }
+
+          # 1) 临时钥匙串 + Apple Distribution 证书
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -base64 32)"
+          printf '%s' "$IOS_DIST_CERT_P12_BASE64" | decode_b64 > "$RUNNER_TEMP/dist.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$RUNNER_TEMP/dist.p12" -P "$IOS_DIST_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH" >/dev/null
+          echo "已导入的签名身份："
+          security find-identity -v -p codesigning "$KEYCHAIN_PATH"
+          if security find-identity -v -p codesigning "$KEYCHAIN_PATH" | grep -q "0 valid identities found"; then
+            echo "::error::没有可用的签名身份，请检查 IOS_DIST_CERT_P12_BASE64 / IOS_DIST_CERT_PASSWORD 是否为 Apple Distribution 证书及私钥"
+            exit 1
+          fi
+
+          # 2) App Store 描述文件（校验 Team 与 Bundle ID）
+          PROFILE_PATH="$RUNNER_TEMP/appstore.mobileprovision"
+          printf '%s' "$IOS_APPSTORE_PROFILE_BASE64" | decode_b64 > "$PROFILE_PATH"
+          security cms -D -i "$PROFILE_PATH" > "$RUNNER_TEMP/profile.plist"
+          PROFILE_UUID=$(/usr/libexec/PlistBuddy -c "Print :UUID" "$RUNNER_TEMP/profile.plist")
+          PROFILE_NAME=$(/usr/libexec/PlistBuddy -c "Print :Name" "$RUNNER_TEMP/profile.plist")
+          PROFILE_TEAM=$(/usr/libexec/PlistBuddy -c "Print :TeamIdentifier:0" "$RUNNER_TEMP/profile.plist")
+          PROFILE_APP_ID=$(/usr/libexec/PlistBuddy -c "Print :Entitlements:application-identifier" "$RUNNER_TEMP/profile.plist")
+          echo "描述文件：$PROFILE_NAME ($PROFILE_UUID)"
+          echo "Team：$PROFILE_TEAM，application-identifier：$PROFILE_APP_ID"
+          if [ "$PROFILE_TEAM" != "$IOS_TEAM_ID" ]; then
+            echo "::error::描述文件 Team ($PROFILE_TEAM) 与 IOS_TEAM_ID ($IOS_TEAM_ID) 不一致"
+            exit 1
+          fi
+          case "$PROFILE_APP_ID" in
+            *."$BUNDLE_ID") ;;
+            *)
+              echo "::error::描述文件 application-identifier ($PROFILE_APP_ID) 与 Bundle ID ($BUNDLE_ID) 不匹配"
+              exit 1
+              ;;
+          esac
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          mkdir -p "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
+          cp "$PROFILE_PATH" "$HOME/Library/MobileDevice/Provisioning Profiles/$PROFILE_UUID.mobileprovision"
+          cp "$PROFILE_PATH" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/$PROFILE_UUID.mobileprovision"
+          {
+            echo "PROFILE_NAME=$PROFILE_NAME"
+            echo "PROFILE_UUID=$PROFILE_UUID"
+          } >> "$GITHUB_ENV"
+
+      - name: Build signed App Store IPA
+        env:
+          IOS_TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          # Xcode 15.4+ 导出方式为 app-store-connect，旧版为 app-store
+          XCODE_VERSION="$(xcodebuild -version | awk 'NR==1{print $2}')"
+          XCODE_MAJOR="${XCODE_VERSION%%.*}"
+          XCODE_MINOR="${XCODE_VERSION#*.}"
+          XCODE_MINOR="${XCODE_MINOR%%.*}"
+          EXPORT_METHOD="app-store"
+          if [ "$XCODE_MAJOR" -gt 15 ] || { [ "$XCODE_MAJOR" -eq 15 ] && [ "$XCODE_MINOR" -ge 4 ]; }; then
+            EXPORT_METHOD="app-store-connect"
+          fi
+          export EXPORT_METHOD
+          echo "Xcode $XCODE_VERSION → export method: $EXPORT_METHOD"
+
+          python3 - <<'PY'
+          import os, plistlib
+          opts = {
+              "method": os.environ["EXPORT_METHOD"],
+              "destination": "export",
+              "signingStyle": "manual",
+              "teamID": os.environ["IOS_TEAM_ID"],
+              "provisioningProfiles": {
+                  os.environ["BUNDLE_ID"]: os.environ["PROFILE_NAME"],
+              },
+              "stripSwiftSymbols": True,
+              "uploadBitcode": False,
+              "uploadSymbols": True,
+          }
+          path = os.path.join(os.environ["RUNNER_TEMP"], "ExportOptions.plist")
+          with open(path, "wb") as f:
+              plistlib.dump(opts, f)
+          print("已生成", path)
+          PY
+
+          # 通过 FLUTTER_XCODE_ 前缀把签名参数传给 xcodebuild，
+          # 无需改工程里的 DEVELOPMENT_TEAM / 描述文件配置
+          export FLUTTER_XCODE_CODE_SIGN_STYLE=Manual
+          export FLUTTER_XCODE_DEVELOPMENT_TEAM="$IOS_TEAM_ID"
+          export FLUTTER_XCODE_PROVISIONING_PROFILE_SPECIFIER="$PROFILE_NAME"
+          export FLUTTER_XCODE_CODE_SIGN_IDENTITY="Apple Distribution"
+
+          # 工程模板里带条件写法 CODE_SIGN_IDENTITY[sdk=iphoneos*] = "iPhone Developer"，
+          # 额外用 env 传一份条件形式（环境变量名允许含 []，Flutter 会原样转为 xcodebuild 参数）
+          env "FLUTTER_XCODE_CODE_SIGN_IDENTITY[sdk=iphoneos*]=Apple Distribution" \
+            flutter build ipa --release --export-options-plist="$RUNNER_TEMP/ExportOptions.plist"
+
+      - name: Verify signed IPA
+        run: |
+          set -euo pipefail
+          IPA="$(find build/ios/ipa -maxdepth 1 -name '*.ipa' | head -n 1)"
+          if [ -z "$IPA" ]; then
+            echo "::error::未找到构建产物 build/ios/ipa/*.ipa"
+            exit 1
+          fi
+          echo "IPA：$IPA"
+          ls -lh "$IPA"
+          shasum -a 256 "$IPA"
+
+          rm -rf "$RUNNER_TEMP/ipa-unpacked"
+          mkdir -p "$RUNNER_TEMP/ipa-unpacked"
+          unzip -q "$IPA" -d "$RUNNER_TEMP/ipa-unpacked"
+          APP="$RUNNER_TEMP/ipa-unpacked/Payload/Runner.app"
+          test -f "$APP/PrivacyInfo.xcprivacy"
+          test -f "$APP/embedded.mobileprovision"
+          codesign -dv --verbose=2 "$APP" 2>&1 | tee "$RUNNER_TEMP/codesign.txt"
+          if ! grep -q "Authority=Apple Distribution" "$RUNNER_TEMP/codesign.txt"; then
+            echo "::error::IPA 不是 Apple Distribution 签名，请检查证书类型"
+            exit 1
+          fi
+          echo "CFBundleShortVersionString=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")"
+          echo "CFBundleVersion=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist")"
+
+      - name: Upload signed IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: howride-ios-appstore-ipa
+          path: build/ios/ipa/*.ipa
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload to App Store Connect
+        if: ${{ inputs.upload_to_appstore }}
+        env:
+          APPSTORE_CONNECT_API_KEY_ID: ${{ secrets.APPSTORE_CONNECT_API_KEY_ID }}
+          APPSTORE_CONNECT_API_ISSUER_ID: ${{ secrets.APPSTORE_CONNECT_API_ISSUER_ID }}
+          APPSTORE_CONNECT_API_PRIVATE_KEY: ${{ secrets.APPSTORE_CONNECT_API_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/private_keys"
+          printf '%s\n' "$APPSTORE_CONNECT_API_PRIVATE_KEY" | tr -d '\r' > "$HOME/private_keys/AuthKey_${APPSTORE_CONNECT_API_KEY_ID}.p8"
+          chmod 600 "$HOME/private_keys/AuthKey_${APPSTORE_CONNECT_API_KEY_ID}.p8"
+          export API_PRIVATE_KEYS_DIR="$HOME/private_keys"
+          IPA="$(find build/ios/ipa -maxdepth 1 -name '*.ipa' | head -n 1)"
+          xcrun altool --upload-app -f "$IPA" -t ios \
+            --apiKey "$APPSTORE_CONNECT_API_KEY_ID" \
+            --apiIssuer "$APPSTORE_CONNECT_API_ISSUER_ID" \
+            --verbose
+          echo "已上传到 App Store Connect。请到 App Store Connect → TestFlight / 版本页面等待处理完成（通常 5~30 分钟）。"
