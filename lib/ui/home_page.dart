@@ -74,7 +74,7 @@ class HomePage extends StatelessWidget {
               const SizedBox(height: 8),
               Center(
                 child: Text(
-                  'HowRide ${AppController.appVersion} · '
+                  'Ride Manager ${AppController.appVersion} · '
                   '${c.isDemo ? t('演示模式') : t('实机模式')}',
                   style: AppText.meta,
                 ),

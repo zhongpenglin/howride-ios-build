@@ -41,7 +41,7 @@ class BikeApp extends StatelessWidget {
     return AppScope(
       controller: controller,
       child: MaterialApp(
-        title: 'HowRide',
+        title: 'Ride Manager',
         debugShowCheckedModeBanner: false,
         theme: AppTheme.light(),
         // 说明：未引入 flutter_localizations（保持零插件依赖），

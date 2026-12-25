@@ -1090,7 +1090,7 @@ enum NativeOps {
       try data.write(to: url, options: .atomic)
       let appName = (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
         ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String)
-        ?? "HowRide"
+        ?? "Ride Manager"
       result("文件 App > 我的 iPhone > \(appName) > \(safeName)")
     } catch {
       result(FlutterError(code: "SAVE_FAIL", message: "保存失败：\(error.localizedDescription)", details: nil))

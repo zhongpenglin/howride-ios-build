@@ -632,7 +632,7 @@ class _MePageState extends State<MePage> {
                 ),
                 const SizedBox(width: 10),
                 const Expanded(
-                  child: Text('HowRide',
+                  child: Text('Ride Manager',
                       style: TextStyle(
                           fontSize: 15, fontWeight: FontWeight.w700)),
                 ),

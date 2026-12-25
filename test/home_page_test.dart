@@ -6,7 +6,7 @@
 /// 3. 工厂模式入口需要密码 1206，错误有明确提示、正确才跳转；
 /// 4. 关于区只保留版本号 + 开发方，协议/需求依据、技术栈等全部移除。
 /// V2.1 追加：主界面在 360×640 逻辑像素下不滚动即可看全（一页显示）。
-/// 另外验证应用名与版本的展示（HowRide / 当前版本）与语言切换。
+/// 另外验证应用名与版本的展示（Ride Manager / 当前版本）与语言切换。
 library;
 
 import 'package:bike_app/app.dart';
@@ -117,14 +117,14 @@ void main() {
       expect(tester.getBottomLeft(find.text(name).first).dy, lessThanOrEqualTo(640));
     }
     expect(
-        tester.getBottomLeft(find.textContaining('HowRide ')).dy,
+        tester.getBottomLeft(find.textContaining('Ride Manager ')).dy,
         lessThanOrEqualTo(640));
   });
 
-  testWidgets('底部展示应用名 HowRide 与当前版本号', (tester) async {
+  testWidgets('底部展示应用名 Ride Manager 与当前版本号', (tester) async {
     await pumpHome(tester);
     final foot =
-        find.textContaining('HowRide ${AppController.appVersion}');
+        find.textContaining('Ride Manager ${AppController.appVersion}');
     await scrollTo(tester, foot);
     expect(foot, findsOneWidget);
   });
